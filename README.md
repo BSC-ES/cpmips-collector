@@ -1,4 +1,4 @@
-# cpmip_collect
+# cpmips-collector
 
 Collects the CMIP7 CPMIP metrics (User Guide v1.5) from Slurm accounting and fills the rows of the Task Team spreadsheet. One file, Python 3.6 or newer, nothing to install. It only reads: it does not submit jobs or change your files, and it uses the network only if you ask for `--ssh`.
 
@@ -75,9 +75,9 @@ Columns: `job_id, state, submit, start, end, nodes, cores`. Optional: `job_name,
 - [CMIP7 Energy Consumption and Carbon Footprint Task Team](https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/).
 - [Acosta et al. (2024), The computational and energy cost of simulation and storage for climate science: lessons from CMIP6, GMD 17](https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html).
 
-## Questions
+## Issues or doubts
 
-energy-carbon-questionnaire@wcrp-cmip.org
+Contact the CMIP7 Energy Consumption and Carbon Footprint Task Team: energy-carbon-questionnaire@wcrp-cmip.org
 
 ## License
 

@@ -18,7 +18,8 @@ Needs Python 3.6 or newer and nothing else. It only reads: it never submits jobs
 never changes your files. It uses the network only for --ssh, and only to that host.
 
 Guidelines (metric definitions): https://zenodo.org/records/21258398
-Task Team:  https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/
+CMIP7 Energy Consumption and Carbon Footprint Task Team: https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/
+Issues or doubts: energy-carbon-questionnaire@wcrp-cmip.org
 CMIP6 CPMIP paper:  https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html
 
 Maintainers: the spreadsheet layout is defined only in SHEET_COLUMNS, MACHINE_COLUMNS
@@ -48,6 +49,7 @@ TOOL_VERSION = "0.1.0"
 GUIDE_VERSION = "1.5"
 CONTACT = "energy-carbon-questionnaire@wcrp-cmip.org"
 GUIDELINES = "https://zenodo.org/records/21258398"
+TASK_TEAM = "CMIP7 Energy Consumption and Carbon Footprint Task Team"
 
 # --- Spreadsheet layout. A change in the spreadsheet is one edit here. ---
 
@@ -1228,7 +1230,8 @@ def cmd_run(args):
     print("  To bring a file in: select the cell, then File > Import > Upload, 'Replace data at selected cell',")
     print("  separator Tab. Or copy it from a text editor. Do not copy from a terminal: it turns tabs into spaces.")
     print(f"  Kept for your records: {per_simulation} and {provenance}")
-    print(f"  Metric definitions: {GUIDELINES}   Questions: {CONTACT}")
+    print(f"  Metric definitions: {GUIDELINES}")
+    print(f"  Issues or doubts: {TASK_TEAM}, {CONTACT}")
 
 
 def ask(question, default="", required=True, check=None):
