@@ -79,6 +79,10 @@ Columns: `job_id, state, submit, start, end, nodes, cores`. Optional: `job_name,
 
 energy-carbon-questionnaire@wcrp-cmip.org
 
+## License
+
+MIT, see [LICENSE](LICENSE).
+
 ## Maintainers
 
 - Spreadsheet layout: `SHEET_COLUMNS`, `MACHINE_COLUMNS`, `GROUP_COLUMNS` at the top of the script.
