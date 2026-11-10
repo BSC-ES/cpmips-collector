@@ -56,7 +56,7 @@ If you already know a value, give it directly (for example `coupling_cost = 0.12
 ## Good to know
 
 - **Experiment types.** In a `production` simulation, jobs that failed, timed out or were cancelled after starting go to the *Discarded* row, as in the Guide. Their simulated years are not known, so that row has no SYPD. A simulation declared `tuning` or `discarded` keeps all its jobs.
-- **Energy.** The sheet asks for dynamic energy, which is the job's energy minus idle power × nodes × time. `idle_power_w` is the known idle power of a node, or what a job that does nothing consumes (Guide, Energy profiling). Total energy and the measurement method go in the comments column.
+- **Energy.** The sheet asks for dynamic energy, which is the job's energy minus idle power × nodes × time. `idle_power_w` is the known idle power of a node, or what a job that does nothing consumes (Guide, Energy profiling). Total energy and the measurement method go in the comments column. Energy is read from the job steps that ran the model (`srun` or `mpirun`); the whole-job value is used only when no step has a reading.
 - **Cores** are allocated physical cores: hyperthreads are not counted, and idle cores of a node you hold are. If nodes are shared between jobs on a machine with hyperthreading on, core-hours can be up to twice too high.
 - **Data output** is measured when you run the script. If the output was already moved or deleted, write its size instead: `data_output = 7500 GB`.
 - **Ensembles.** Jobs of one simulation must run one after the other. For members running at the same time, use `members = ...` and `{member}` in the job name.

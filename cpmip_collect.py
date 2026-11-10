@@ -467,11 +467,14 @@ def job_state_kind(states, elapsed):
 
 
 def component_energy(alloc, steps):
-    """Energy of one job component: allocation row, then extern step, then sum of numbered steps."""
+    """(joules, node-seconds they cover) of one job component, or (None, 0): the steps that ran
+    the model (srun or mpirun) if they have a reading, otherwise the whole job."""
     reading = lambda row: parse_energy(row.get("ConsumedEnergyRaw"))
-    values = known([reading(alloc)] + [reading(s) for s in steps if s["step"] == "extern"])
-    numbered = known(reading(s) for s in steps if s["step"].isdigit())
-    return values[0] if values else (sum(numbered) if numbered else None)
+    node_seconds = lambda row: to_int(row.get("NNodes")) * to_int(row.get("ElapsedRaw"))
+    measured = [s for s in steps if s["step"].isdigit() and reading(s) is not None]
+    if measured:
+        return sum(reading(s) for s in measured), sum(node_seconds(s) for s in measured)
+    return (reading(alloc), node_seconds(alloc)) if reading(alloc) is not None else (None, 0)
 
 
 def component_memory(steps, nodes, min_step_s):
@@ -522,7 +525,8 @@ def build_job(base, allocs, steps, min_step_s, per_node):
         "end": max(times("End"), default=None), "elapsed": max(seconds), "nodes": sum(nodes), "cpus": sum(cpus),
         "cores": sum(cores), "core_hours": sum(c * e for c, e in zip(cores, seconds)) / 3600.0,
         "partial_node": sum(cpus) < sum(nodes) * per_node,
-        "gpus": sum(parse_gpus(a.get("AllocTRES")) for a in parts), "energy_j": total_or_none(energies),
+        "gpus": sum(parse_gpus(a.get("AllocTRES")) for a in parts), "energy_j": total_or_none([e for e, _ in energies]),
+        "energy_node_s": sum(n for _, n in energies),
         "memory_bytes": total_or_none([m for m, _ in memories]), "memory_reason": next((r for _, r in memories if r), ""),
     }
 
@@ -634,6 +638,7 @@ class CsvAccounting:
                 "eligible": parse_time(row.get("eligible")), "start": start, "end": end, "elapsed": elapsed,
                 "nodes": to_int(row["nodes"]), "cpus": cores, "cores": cores, "core_hours": cores * elapsed / 3600.0,
                 "partial_node": False, "gpus": to_int(row.get("gpus")), "energy_j": parse_energy(row.get("energy_j")),
+                "energy_node_s": to_int(row["nodes"]) * elapsed,
                 "memory_bytes": memory, "memory_reason": "" if memory else "no memory_bytes in the accounting file"}
 
 
@@ -759,7 +764,7 @@ def energy_of_jobs(jobs, idle_power_w):
     measured = [j for j in jobs if j["energy_j"] is not None]
     short = [j["elapsed"] < SHORT_JOB_S for j in jobs if j["energy_j"] is None]
     total = sum(j["energy_j"] for j in measured) / 1e6
-    idle = None if idle_power_w is None else sum(idle_power_w * j["nodes"] * j["elapsed"] for j in measured) / 1e6
+    idle = None if idle_power_w is None else sum(idle_power_w * j["energy_node_s"] for j in measured) / 1e6
     return {"total": total, "dynamic": None if idle is None else total - idle,
             "missing": short.count(False), "short": short.count(True)}
 
@@ -894,8 +899,7 @@ def evaluate_energy(sim, machine, site, counted, res):
         why["energy_mj"] = f"idle_power_w = {machine['idle_power_w']} W is too high: dynamic energy would be negative"
     else:
         res["energy_mj"] = energy["dynamic"]
-    powers = [j["energy_j"] / (j["nodes"] * j["elapsed"]) for j in counted
-              if j["energy_j"] is not None and j["elapsed"] and j["nodes"]]
+    powers = [j["energy_j"] / j["energy_node_s"] for j in counted if j["energy_j"] is not None and j["energy_node_s"]]
     odd = [p for p in powers if not PLAUSIBLE_W_PER_NODE[0] <= p <= PLAUSIBLE_W_PER_NODE[1]]
     if odd:
         notes.append(f"{len(odd)} jobs have implausible power per node (for example {odd[0]:.0f} W); check the energy")
@@ -1132,7 +1136,7 @@ def scrub_paths(reasons):
 
 def build_provenance(rows, results):
     """How each number was obtained. Has job IDs and raw values, no user names or paths."""
-    job_fields = ("id", "name", "state", "kind", "elapsed", "nodes", "cpus", "cores", "core_hours", "gpus", "energy_j",
+    job_fields = ("id", "name", "state", "kind", "elapsed", "nodes", "cpus", "cores", "core_hours", "gpus", "energy_j", "energy_node_s",
                   "memory_bytes")
     return {
         "tool_version": TOOL_VERSION, "guide_version": GUIDE_VERSION,
