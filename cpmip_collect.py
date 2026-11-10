@@ -100,7 +100,6 @@ FAILED_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED",
                  "DEADLINE", "PREEMPTED"}
 NO_VAL_ENERGY = 2 ** 63          # Slurm writes huge NO_VAL numbers when there is no reading
 SHORT_JOB_S = 120                # a shorter job with no energy reading counts as zero energy
-PLAUSIBLE_W_PER_NODE = (30, 5000)
 DEFAULT_GATHER_S = 30            # Slurm's default accounting sampling period
 OVERLAP_MARGIN_S = 60
 SIZE_TIMEOUT_S = 7200            # walking a large output tree over ssh can take a while
@@ -743,9 +742,10 @@ def model_static(model, sizes):
         if vc is None:
             why["complexity"] = f"optional: set prognostic_variables, or restart, for component {name}"
         executable, executable_why = resolve_size(comp["executable"], sizes)
-        if executable is None or not comp["processes"]:
-            detail = executable_why if executable is None else "processes is not set"
-            why.setdefault("mi", f"component {name}: executable {detail}")
+        if executable is None:
+            why.setdefault("mi", f"component {name}: executable {executable_why}")
+        elif not comp["processes"]:
+            why.setdefault("mi", f"component {name}: processes is not set (how many processes run its executable)")
         instructions.append(executable * comp["processes"] if executable is not None and comp["processes"] else None)
         points.append(gc), restarts.append(restart), variables.append(vc)
     complexity = total_or_none(variables)
@@ -784,7 +784,7 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
     """All per-simulation metrics; each is None when not available, with the reason in 'why'."""
     jobs, notes = site.fetch(sim) if sim.get("job_ids") or sim.get("job_name") else ([], [])
     res = {"name": sim["name"], "platform": machine["name"], "experiment_type": sim["label"], "model": model["name"],
-           "why": {}, "notes": notes, "jobs": jobs, "energy_source": "", "failed": None}
+           "why": {}, "notes": notes, "warnings": [], "jobs": jobs, "energy_source": "", "failed": None}
     completed, failed, active = ([j for j in jobs if j["kind"] == kind] for kind in ("completed", "failed", "active"))
     ran = completed + failed
     if active:
@@ -850,11 +850,42 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
     put(res, "data_output_cost", *data_output_cost(sim, site, chsy, notes))
     put(res, "coupling_cost", *coupling_cost(sim, model, chsy))
     put(res, "memory_bloat", *memory_bloat(sim, site, static, completed, notes))
+    res["warnings"].extend(implausible_values(sim, res, bytes_out))
 
     if moved:      # for the Discarded row
         res["failed"] = {"n": len(moved), "core_hours": sum(j["core_hours"] for j in moved), "sizes": job_sizes(moved),
                          "energy": energy_of_jobs(moved, machine.get("idle_power_w")), "energy_source": site.energy_method}
     return res
+
+
+def implausible_values(sim, res, bytes_out):
+    """Warnings for metric values that cannot be right. The values are kept, so the user can check them."""
+    given = lambda key: "the given value" if sim.get(key) is not None else None
+    found = []
+    # Guide, Tier 3 points 2 and 3.1: both are 1 - (reference core-hours) / (core-hours of the run), so they are
+    # below 1, and below 0 only if the reference (run without I/O, or standalone components) cost more.
+    for metric, label, reference, inputs in (
+            ("coupling_cost", "Coupling Cost", "the standalone components", "standalone_core_hours (core-hours per "
+                                                                           "simulated year of each standalone component)"),
+            ("data_output_cost", "Data Output Cost", "the run without I/O", "no_io_jobs and no_io_years")):
+        value = res[metric]
+        if value is not None and value >= 1:
+            found.append(f"{label} is {value:.2f}, but the Guide defines it as 1 minus a ratio of core-hours, "
+                         f"so it is below 1: check {given(metric) or inputs}")
+        elif value is not None and value < 0:
+            found.append(f"{label} is {value:.2f}: it is negative only if {reference} cost more core-hours "
+                         f"than the run itself: check {given(metric) or inputs}")
+    if res["memory_bloat"] is not None and res["memory_bloat"] < 0:
+        found.append(f"Memory Bloat is {res['memory_bloat']:.2f}: the model used less memory than its executables "
+                     f"take: check {given('memory_bloat') or 'executable and processes of each component'}")
+    speeds = [(m, res[m]) for m in ("sypd", "qsypd", "rsypd")]
+    for (fast, a), (slow, b) in zip(speeds, speeds[1:]):
+        if a is not None and b is not None and b > a * 1.001:
+            found.append(f"{slow.upper()} ({b:.2f}) is higher than {fast.upper()} ({a:.2f}), but waiting can only "
+                         f"make it slower: check the given values, or jobs that overlap in time")
+    if bytes_out == 0 and sim["label"] != "Discarded":
+        found.append("Data Output is 0 GB: check that data_output points to the scientific output")
+    return found
 
 
 def warn_overlaps(jobs, notes):
@@ -896,17 +927,29 @@ def evaluate_energy(sim, machine, site, counted, res):
         why["energy_mj"] = (f"total energy is known ({energy['total']:.1f} MJ) but the Guide asks for dynamic energy: "
                             f"set idle_power_w in [machine {machine['name']}]")
     elif energy["dynamic"] <= 0:
-        why["energy_mj"] = f"idle_power_w = {machine['idle_power_w']} W is too high: dynamic energy would be negative"
+        why["energy_mj"] = (f"dynamic energy would be negative: the jobs draw less than idle_power_w = "
+                            f"{machine['idle_power_w']:g} W per node. Either idle_power_w is too high or the energy "
+                            f"readings are incomplete")
     else:
         res["energy_mj"] = energy["dynamic"]
-    powers = [j["energy_j"] / j["energy_node_s"] for j in counted if j["energy_j"] is not None and j["energy_node_s"]]
-    odd = [p for p in powers if not PLAUSIBLE_W_PER_NODE[0] <= p <= PLAUSIBLE_W_PER_NODE[1]]
-    if odd:
-        notes.append(f"{len(odd)} jobs have implausible power per node (for example {odd[0]:.0f} W); check the energy")
+    powers = [(j["id"], j["energy_j"] / j["energy_node_s"]) for j in counted
+              if j["energy_j"] is not None and j["energy_node_s"]]
+    idle = machine.get("idle_power_w")
+    low = [(i, p) for i, p in powers if idle and p < idle]
+    if low:
+        res["warnings"].append(f"{len(low)} jobs draw less than idle_power_w = {idle:g} W per node ({examples(low)}). "
+                               f"A node cannot use less than idle, so either some nodes have no energy readings "
+                               f"(compare with sacct, step by step) or idle_power_w is too high")
     if any(j["partial_node"] for j in counted):
         notes.append("some jobs did not use whole nodes: Slurm energy is per node, so it includes other jobs")
     if any(j["gpus"] for j in counted) and site.energy_plugin == "rapl":
         notes.append("jobs use GPUs but RAPL only measures CPU and DRAM, so GPU energy is not included")
+
+
+def examples(job_powers, limit=3):
+    """'job 123: 163 W, job 456: 90 W ...' for a list of (job ID, watts per node)."""
+    text = ", ".join(f"job {i}: {p:.0f} W" for i, p in job_powers[:limit])
+    return text + (" ..." if len(job_powers) > limit else "")
 
 
 def data_output_cost(sim, site, chsy, notes):
@@ -1129,9 +1172,17 @@ def write_results(directory, rows, results, cfg):
     return experiment, group, machines, per_simulation, provenance
 
 
-def scrub_paths(reasons):
+PATH_TOKEN = re.compile(r"[^\s,;()\"']*/[^\s,;()\"']*")
+NOT_A_PATH = re.compile(r"[A-Z][A-Za-z]*/[A-Za-z-]+")      # I/O, W/node, GB/core-hour
+
+
+def scrub_path(text):
     """Paths can contain user names, so they stay out of the provenance file."""
-    return {key: re.sub(r"(/[^\s,;]+)+", "<path>", text) for key, text in reasons.items()}
+    return PATH_TOKEN.sub(lambda m: m.group() if NOT_A_PATH.fullmatch(m.group()) else "<path>", text)
+
+
+def scrub_paths(reasons):
+    return {key: scrub_path(text) for key, text in reasons.items()}
 
 
 def build_provenance(rows, results):
@@ -1143,7 +1194,8 @@ def build_provenance(rows, results):
         "generated": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "rows": [dict(row, why=scrub_paths(row["why"])) for row in rows],
         "simulations": [{
-            "name": r["name"], "notes": r["notes"], "missing": scrub_paths(r["why"]), "energy_source": r["energy_source"],
+            "name": r["name"], "notes": r["notes"], "warnings": [scrub_path(w) for w in r["warnings"]],
+            "missing": scrub_paths(r["why"]), "energy_source": r["energy_source"],
             "jobs": [{k: j.get(k) for k in job_fields} for j in r["jobs"]],
         } for r in results],
     }
@@ -1156,6 +1208,8 @@ def print_report(rows, results):
               f"{res['n_active']} running or pending")
         for note in res["notes"]:
             print(f"  note: {note}")
+        for warning in res["warnings"]:
+            print(f"  WARNING: {warning}")
     for row in rows:
         print(f"\n=== {row['platform']} | {row['experiment_type']} | {row['model']} " + "=" * 20)
         tier = None
@@ -1165,6 +1219,10 @@ def print_report(rows, results):
                 print(f"  Tier {tier}")
             text = cell(row, key, spec)
             print(f"    {label:38s} {text if text else '-':>16s}  {'' if text else row['why'].get(key, '')}")
+    count = sum(len(res["warnings"]) for res in results)
+    if count:
+        print(f"\n{count} WARNING{'S' if count > 1 else ''} above: some values cannot be right. "
+              f"Check them before pasting the results.")
 
 
 # --- Commands ---
