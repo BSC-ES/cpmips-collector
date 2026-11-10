@@ -1226,7 +1226,8 @@ def cmd_run(args):
     print(f"  1. Tab 'General Information', cell {GROUP_PASTE_CELL}: {group}")
     print(f"  2. Tab 'General Information', cell {MACHINE_PASTE_CELL}: {machines}")
     print(f"  3. Tab 'Experiment Metrics', cell {EXPERIMENT_PASTE_CELL}: {experiment}")
-    print("     Add rows to a table first if it has fewer free rows than the file.")
+    print("     Add rows to a table first if it has fewer free rows than the file. The file holds every setup,")
+    print("     so after adding one, paste it again over the rows you pasted before.")
     print("  To bring a file in: select the cell, then File > Import > Upload, 'Replace data at selected cell',")
     print("  separator Tab. Or copy it from a text editor. Do not copy from a terminal: it turns tabs into spaces.")
     print(f"  Kept for your records: {per_simulation} and {provenance}")
@@ -1283,6 +1284,37 @@ def answer_yes(question):
     return ask(f"{question} (y/n)", "n", check=one_of("y", "n", "yes", "no")).lower().startswith("y")
 
 
+def ask_value(lines, question, key):
+    """Ask for a value the centre may already know; add it to lines if given."""
+    value = ask(question, required=False, check=needs_number)
+    if value:
+        lines.append(f"{key} = {value}")
+    return value
+
+
+def existing_settings(path):
+    """Machines, models (with components and grid-less components) and simulations already in a
+    settings file, so that init can add a setup to it."""
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
+    try:
+        parser.read(path, encoding="utf-8")
+    except configparser.Error as err:
+        raise CollectorError(f"cannot read {path}: {err}")
+    found = {"machine": [], "model": {}, "simulation": []}
+    for title in parser.sections():
+        kind, _, name = title.partition(" ")
+        if kind == "model":
+            found["model"][name.strip()] = (split_list(parser[title].get("components")), set())
+        elif kind in found:
+            found[kind].append(name.strip())
+    for title in parser.sections():
+        parts = title.split()
+        model = " ".join(parts[1:-1])
+        if parts[0] == "component" and model in found["model"] and parser[title].get("grid_points") == "0":
+            found["model"][model][1].add(parts[-1])
+    return found
+
+
 def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_component_grids):
     """Tier 3 questions: the value if it is known, otherwise what the script needs to compute it."""
     print("\n--- Tier 3 metrics ---")
@@ -1292,9 +1324,11 @@ def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_comp
     grid_components = [c for c in components if c not in gridless]
     restarts = {}
 
-    known = ask("Complexity: total prognostic variables of the model", required=False, check=needs_number)
-    if known:
-        model_lines.append(f"complexity = {known}")
+    if model_lines is None:
+        print("Complexity and the Memory Bloat inputs belong to the model, which is already in the settings file:")
+        print("edit its sections there to add or change them.\n")
+    elif ask_value(model_lines, "Complexity: total prognostic variables of the model", "complexity"):
+        pass
     else:
         for comp in components:
             if comp in gridless:
@@ -1306,10 +1340,9 @@ def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_comp
             elif has_component_grids:
                 restarts[comp] = ask(f"{comp}: one restart set (folder or size), to estimate it", required=False)
 
-    known = ask("Memory Bloat (ratio)", required=False, check=needs_number)
-    if known:
-        simulation_lines.append(f"memory_bloat = {known}")
-    elif answer_yes("Compute Memory Bloat from the executables and restart files?"):
+    if ask_value(simulation_lines, "Memory Bloat (ratio)", "memory_bloat"):
+        pass
+    elif model_lines is not None and answer_yes("Compute Memory Bloat from the executables and restart files?"):
         for comp in components:
             component_lines[comp].append(f"executable = {ask(f'{comp}: path of the executable')}")
             component_lines[comp].append(f"processes = {ask(f'{comp}: number of processes', check=needs_number)}")
@@ -1324,10 +1357,7 @@ def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_comp
     print("\nData Output Cost: the share of the computing cost caused by writing output.")
     print("It is 1 - (core-hours per simulated year without I/O) / (core-hours per simulated year),")
     print("so it needs the same experiment run again with I/O switched off.")
-    known = ask("Data Output Cost (ratio)", required=False, check=needs_number)
-    if known:
-        simulation_lines.append(f"data_output_cost = {known}")
-    else:
+    if not ask_value(simulation_lines, "Data Output Cost (ratio)", "data_output_cost"):
         jobs = ask("Job IDs of the same run with I/O switched off", required=False, check=needs_job_ids)
         if jobs:
             simulation_lines += [f"no_io_jobs = {jobs}",
@@ -1340,9 +1370,7 @@ def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_comp
     print("  It is 1 - (sum of the standalone core-hours of each component) / (core-hours of the coupled run).")
     print("Sequential coupling: components take turns on the same cores (integrated coupling, SPMD).")
     print("  It needs the scaling curves of the components, so you give the value yourself.")
-    known = ask("Coupling Cost (ratio)", required=False, check=needs_number)
-    if known:
-        simulation_lines.append(f"coupling_cost = {known}")
+    if ask_value(simulation_lines, "Coupling Cost (ratio)", "coupling_cost"):
         return
     coupling = ask("Coupling: concurrent, sequential or none", required=False,
                    check=one_of("concurrent", "sequential", "none")).lower()
@@ -1361,55 +1389,71 @@ def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_comp
             print("  Needed for every component, so Coupling Cost stays blank.")
 
 
+def in_file(names):
+    return f" (in the file: {', '.join(names)})" if names else ""
+
+
 def cmd_init(args):
-    if os.path.exists(args.config) and not args.force:
-        raise CollectorError(f"{args.config} already exists. Edit it, or use --force to replace it.")
+    adding = os.path.exists(args.config) and not args.force
+    existing = existing_settings(args.config) if adding else {"machine": [], "model": {}, "simulation": []}
     settings = SlurmAccounting({"name": ""})
-    cluster = settings.settings.get("ClusterName", "")
-    plugin = settings.energy_plugin
     print("Answer a few questions; a value in [brackets] is used if you press Enter.")
-    if plugin:
-        print(f"This machine reports energy through Slurm with: {plugin}.")
-    lines = ["; CPMIP collection settings. Full list of options: example_cpmip.ini", ""]
-    print("\n--- Institute ---")
-    lines += ["[institute]", f"name = {ask('Modelling group name')}", f"location = {ask('Group location (city, country)')}",
-              f"contact = {ask('Contact email for the Task Team')}", ""]
+    if settings.energy_plugin:
+        print(f"This machine reports energy through Slurm with: {settings.energy_plugin}.")
+    lines = []
+    if adding:
+        print(f"\n{args.config} exists, so this adds a new setup to it. Use --force to start a new file instead.")
+    else:
+        print("\n--- Institute ---")
+        lines += ["; CPMIP collection settings. Full list of options: example_cpmip.ini", "",
+                  "[institute]", f"name = {ask('Modelling group name')}", f"location = {ask('Group location (city, country)')}",
+                  f"contact = {ask('Contact email for the Task Team')}", ""]
+
     print("\n--- Machine ---")
-    machine = ask("Machine name", cluster)
-    lines += [f"[machine {machine}]", f"location = {ask('Machine location (city, country)')}",
-              f"cores_per_node = {ask('Physical cores per node, without hyperthreads', check=needs_number)}",
-              f"pue = {ask('Power Usage Effectiveness (PUE) of the centre', check=needs_number)}",
-              f"emission_factor = {ask('Emission factor, kg CO2/MWh', check=needs_number)}"]
-    idle = ask("Idle power per node in W", required=False, check=needs_number)
-    lines.append(f"idle_power_w = {idle}" if idle else "; idle_power_w = 250    ; needed for dynamic energy")
-    if answer_yes(f"Can you provide the energy mix ({', '.join(ENERGY_SOURCES)}, in %)?"):
-        shares = [(source, ask(f"{source.capitalize()} (%)", required=False, check=needs_number)) for source in ENERGY_SOURCES]
-        lines += [f"{source} = {share}" for source, share in shares if share]
-        lines.append(f"energy_mix_source = {ask('Where do these numbers come from (link or reference)')}")
-    lines.append("")
+    default = existing["machine"][0] if existing["machine"] else settings.settings.get("ClusterName", "")
+    machine = ask("Machine name" + in_file(existing["machine"]), default)
+    if machine not in existing["machine"]:
+        lines += [f"[machine {machine}]", f"location = {ask('Machine location (city, country)')}",
+                  f"cores_per_node = {ask('Physical cores per node, without hyperthreads', check=needs_number)}",
+                  f"pue = {ask('Power Usage Effectiveness (PUE) of the centre', check=needs_number)}",
+                  f"emission_factor = {ask('Emission factor, kg CO2/MWh', check=needs_number)}"]
+        idle = ask("Idle power per node in W", required=False, check=needs_number)
+        lines.append(f"idle_power_w = {idle}" if idle else "; idle_power_w = 250    ; needed for dynamic energy")
+        if answer_yes(f"Can you provide the energy mix ({', '.join(ENERGY_SOURCES)}, in %)?"):
+            shares = [(source, ask(f"{source.capitalize()} (%)", required=False, check=needs_number)) for source in ENERGY_SOURCES]
+            lines += [f"{source} = {share}" for source, share in shares if share]
+            lines.append(f"energy_mix_source = {ask('Where do these numbers come from (link or reference)')}")
+        lines.append("")
 
     print("\n--- Model ---")
-    model = ask("Model name, as in the spreadsheet (e.g. EC-Earth3-SR)")
-    components = split_list(ask("Components, comma separated (e.g. atm, oce)"))
-    model_lines = [f"[model {model}]", f"type = {ask('Model type (aogcm, agcm, ogcm, ...)')}",
-                   f"components = {', '.join(components)}"]
-    total = ask("Number of Grid Points (Resolution): total 3D points of the model. Press Enter to give them per component",
-                required=False, check=needs_number)
-    component_lines = {comp: [] for comp in components}
-    gridless = set()
-    if total:
-        model_lines.append(f"grid_points = {total}")
+    print("Each model, configuration or resolution is its own model, with its own row in the spreadsheet.")
+    model = ask("Model name, as in the spreadsheet (e.g. EC-Earth3-SR)" + in_file(existing["model"]))
+    if model in existing["model"]:
+        components, gridless = existing["model"][model]
+        model_lines, component_lines, total = None, {comp: [] for comp in components}, True
+        print(f"  Using [model {model}] from {args.config}.")
     else:
-        for comp in components:
-            grid = ask(f"{comp}: grid (F320, O1280, R2B8, 362x332), number of horizontal points, or none", check=needs_grid)
-            if grid.lower() == "none":
-                gridless.add(comp)
-                component_lines[comp].append("grid_points = 0")
-            else:
-                component_lines[comp] += [f"grid = {grid}", f"levels = {ask(f'{comp}: vertical levels', check=needs_number)}"]
+        components = split_list(ask("Components, comma separated (e.g. atm, oce)"))
+        model_lines = [f"[model {model}]", f"type = {ask('Model type (aogcm, agcm, ogcm, ...)')}",
+                       f"components = {', '.join(components)}"]
+        total = ask("Number of Grid Points (Resolution): total 3D points of the model. Press Enter to give them per component",
+                    required=False, check=needs_number)
+        component_lines = {comp: [] for comp in components}
+        gridless = set()
+        if total:
+            model_lines.append(f"grid_points = {total}")
+        else:
+            for comp in components:
+                grid = ask(f"{comp}: grid (F320, O1280, R2B8, 362x332), number of horizontal points, or none", check=needs_grid)
+                if grid.lower() == "none":
+                    gridless.add(comp)
+                    component_lines[comp].append("grid_points = 0")
+                else:
+                    component_lines[comp] += [f"grid = {grid}", f"levels = {ask(f'{comp}: vertical levels', check=needs_number)}"]
 
     print("\n--- Experiment ---")
-    name = ask("Simulation name (e.g. historical-r1)")
+    name = ask("Simulation name (e.g. historical-r1)" + in_file(existing["simulation"]),
+               check=lambda text: f"{text} is already in {args.config}" if text in existing["simulation"] else None)
     selection = ask("Job IDs (comma separated), or a job name pattern such as a1b2_*_SIM")
     kind = ask("Type: production, tuning or discarded", "production", check=one_of("production", "tuning", "discarded"))
     simulation_lines = [f"[simulation {name}]", f"machine = {machine}", f"model = {model}", f"type = {kind.lower()}"]
@@ -1423,14 +1467,15 @@ def cmd_init(args):
     if answer_yes("Do you want to report the Tier 3 metrics as well?"):
         ask_tier3(model_lines, component_lines, simulation_lines, gridless, not total)
 
-    lines += model_lines + [""]
-    for comp, values in component_lines.items():
-        if values:
-            lines += [f"[component {model} {comp}]"] + values + [""]
+    if model_lines is not None:
+        lines += model_lines + [""]
+        for comp, values in component_lines.items():
+            if values:
+                lines += [f"[component {model} {comp}]"] + values + [""]
     lines += simulation_lines + [""]
-    with open(args.config, "w", encoding="utf-8", errors="replace") as handle:
-        handle.write("\n".join(lines))
-    print(f"\nWrote {args.config}. Next:  {next_command('check')}")
+    with open(args.config, "a" if adding else "w", encoding="utf-8", errors="replace") as handle:
+        handle.write(("\n" if adding else "") + "\n".join(lines))
+    print(f"\n{'Added to' if adding else 'Wrote'} {args.config}. Next:  {next_command('check')}")
 
 
 def safe_terminal_output():
@@ -1456,7 +1501,7 @@ def main(argv=None):
         sub.add_argument("--config", default="cpmip.ini", help="settings file (default: cpmip.ini)")
         sub.add_argument("--ssh", metavar="HOST", help="run on this host through ssh (the settings and results stay here)")
         if name == "init":
-            sub.add_argument("--force", action="store_true", help="replace an existing settings file")
+            sub.add_argument("--force", action="store_true", help="start a new settings file instead of adding to the existing one")
         if name == "run":
             sub.add_argument("--output", default="cpmip_results", help="results folder (default: cpmip_results)")
     args = parser.parse_args(argv)

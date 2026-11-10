@@ -24,7 +24,7 @@ Select the cell, then use *File > Import > Upload*, choose *Replace data at sele
 
 `per_simulation.csv` and `provenance.json` are for your records and stay with you.
 
-Use one settings file per machine. To add simulations, add `[simulation ...]` sections to `cpmip.ini`. All options are in `example_cpmip.ini`.
+To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. The results always hold every setup, so paste them again over the rows you pasted before. Use one settings file per cluster. All options are in `example_cpmip.ini`.
 
 ## From your laptop
 
