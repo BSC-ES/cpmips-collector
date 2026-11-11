@@ -1,6 +1,8 @@
 # cpmips-collector
 
-Collects the CMIP7 CPMIP metrics (User Guide v1.5) from Slurm accounting and fills the rows of the Task Team spreadsheet. One file, Python 3.6 or newer, nothing to install. It only reads: it does not submit jobs or change your files, and it uses the network only if you ask for `--ssh`.
+Measures the CMIP7 CPMIP metrics (Guidelines v1.5) that come from Slurm accounting and disk usage, and writes them ready to paste into the Task Team spreadsheet. One file, Python 3.6 or newer, nothing to install. It only reads: it does not submit jobs or change your files, and it uses the network only if you ask for `--ssh`.
+
+Everything the script does not measure (institute, machine details and energy mix, model, experiment type, simulated years, resolution, complexity) you type in the spreadsheet directly.
 
 ## Use
 
@@ -8,23 +10,22 @@ Run it on a login node of the machine where the simulations ran, or from your la
 
 ```sh
 python3 cpmip_collect.py init     # a few questions, creates cpmip.ini
-python3 cpmip_collect.py check    # what can be collected and what is missing; writes nothing
+python3 cpmip_collect.py check    # what can be measured and what is missing; writes nothing
 python3 cpmip_collect.py run      # writes cpmip_results/
 ```
 
-`run` lists three files to bring into the spreadsheet, in this order (the first two fill the Platform dropdown):
+In the tab *Experiment Metrics* each setup (platform + experiment type + model) has its own row, where you type columns B to E, N and O. `run` writes the measured columns in two files with one line per setup, in the order it prints:
 
-| File | Tab | Cell |
-|---|---|---|
-| `paste_modelling_group.tsv` | General Information | A11 |
-| `paste_machines.tsv` | General Information | B17 |
-| `paste_experiment_metrics.tsv` | Experiment Metrics | B8 |
+| File | Columns |
+|---|---|
+| `paste_columns_F_to_M.tsv` | Core-Hours, Data Output, Energy, SYPD, QSYPD, RSYPD, Parallelisation, Data Output Intensity |
+| `paste_columns_P_to_S.tsv` | Data Output Cost, Coupling Cost, Memory Bloat, General Comments |
 
-Select the cell, then use *File > Import > Upload*, choose *Replace data at selected cell* and separator *Tab*. You can also open the file in a text editor and copy it from there. Do not copy from a terminal window, because terminals turn tabs into spaces and everything lands in one cell.
+Paste each at its first column, in the first of those rows. Select the cell, then use *File > Import > Upload*, choose *Replace data at selected cell* and separator *Tab*. You can also open the file in a text editor and copy it from there. Do not copy from a terminal window, because terminals turn tabs into spaces and everything lands in one cell.
 
 `per_simulation.csv` and `provenance.json` are for your records and stay with you.
 
-To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. The results always hold every setup, so paste them again over the rows you pasted before. Use one settings file per cluster. All options are in `example_cpmip.ini`.
+To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. The results always hold every setup. Use one settings file per cluster. All options are in `example_cpmip.ini`.
 
 ## From your laptop
 
@@ -44,14 +45,11 @@ python3 cpmip_collect.py run --ssh user@login.cluster.org
 
 | Once per | You give |
 |---|---|
-| Centre | name, location, contact |
-| Machine | location, physical cores per node, PUE, emission factor, idle power per node |
-| Model | type, components, and the total number of grid points (or each component's grid and levels) |
-| Simulation | machine, model, type, which jobs, simulated years, where the scientific output is |
+| Machine | physical cores per node, idle power per node |
+| Simulation | machine and model names, type, which jobs, simulated years, where the scientific output is |
+| Tier 3 (optional) | core-hours per simulated year without I/O, and of the standalone components; one restart set and the executables with their processes |
 
-Everything else comes from accounting. At the end `init` asks whether you want to report Tier 3: for each metric you type the value if you know it, or answer what the script needs to compute it. A metric that cannot be obtained stays blank, and `check` says why.
-
-If you already know a value, give it directly (for example `coupling_cost = 0.12`, or `energy = 6615 MJ` with `energy_source = EAR`).
+The script measures the rest. A metric that cannot be obtained stays blank, and `check` says why.
 
 ## Good to know
 
@@ -60,7 +58,8 @@ If you already know a value, give it directly (for example `coupling_cost = 0.12
 - **Cores** are allocated physical cores: hyperthreads are not counted, and idle cores of a node you hold are. If nodes are shared between jobs on a machine with hyperthreading on, core-hours can be up to twice too high.
 - **Data output** is measured when you run the script. If the output was already moved or deleted, write its size instead: `data_output = 7500 GB`.
 - **Ensembles.** Jobs of one simulation must run one after the other. For members running at the same time, use `members = ...` and `{member}` in the job name.
-- **Restart** must point to one restart set only, not to all the restarts of the run.
+- **Memory Bloat** needs one restart set only, not all the restarts of the run, and `executables` as `path:processes`.
+- **Data Output Cost and Coupling Cost** are computed from the core-hours per simulated year you give. For sequential coupling, type the Coupling Cost in the spreadsheet.
 - **Workflow wrappers.** If one Slurm job runs several simulations, accounting cannot split it; `check` warns about this.
 
 ## Other schedulers
@@ -85,5 +84,5 @@ MIT, see [LICENSE](LICENSE).
 
 ## Maintainers
 
-- Spreadsheet layout: `SHEET_COLUMNS`, `MACHINE_COLUMNS`, `GROUP_COLUMNS` at the top of the script.
-- Metric formulas: `evaluate_simulation()` and `aggregate()`.
+- Spreadsheet columns: `PASTE_BLOCKS` at the top of the script.
+- Metric formulas: `evaluate_simulation()` and `build_row()`.

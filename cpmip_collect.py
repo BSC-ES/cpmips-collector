@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-cpmip_collect.py - collect the CMIP7 CPMIP metrics for the Task Team spreadsheet.
+cpmip_collect.py - measure the CMIP7 CPMIP metrics that come from Slurm accounting and disk usage.
 
-You describe your machine, model and simulations once in a small text file. The
-script reads Slurm accounting and the file system, computes the metrics as defined
-in the CMIP7 User Guide (version 1.5), and writes rows to paste into the spreadsheet.
+The CMIP7 spreadsheet asks for values a modelling centre knows (platform, model, simulated
+years, resolution, complexity, ...), which you type in directly, and for values that must be
+measured. This script measures the second kind for each setup (platform + experiment type +
+model) and writes them in two blocks to paste into the tab "Experiment Metrics": columns F to M
+(Tier 1 and 2) and columns P to S (Tier 3 and comments). Definitions: Guidelines, version 1.5.
 
-    python3 cpmip_collect.py init     answer a few questions, creates cpmip.ini
-    python3 cpmip_collect.py check    shows what can be collected, writes nothing
+    python3 cpmip_collect.py init     answer a few questions, creates (or adds to) cpmip.ini
+    python3 cpmip_collect.py check    shows what can be measured, writes nothing
     python3 cpmip_collect.py run      writes the results to cpmip_results/
 
 Add --ssh HOST to run it from your laptop against a cluster, for example:
@@ -22,8 +24,8 @@ CMIP7 Energy Consumption and Carbon Footprint Task Team: https://wcrp-cmip.org/c
 Issues or doubts: energy-carbon-questionnaire@wcrp-cmip.org
 CMIP6 CPMIP paper:  https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html
 
-Maintainers: the spreadsheet layout is defined only in SHEET_COLUMNS, MACHINE_COLUMNS
-and GROUP_COLUMNS. Each metric formula is in evaluate_simulation() or aggregate().
+Maintainers: the spreadsheet columns are defined only in PASTE_BLOCKS. Each metric formula is
+in evaluate_simulation() or build_row().
 """
 
 import argparse
@@ -56,39 +58,25 @@ TASK_TEAM = "CMIP7 Energy Consumption and Carbon Footprint Task Team"
 DECIMALS = ".2f"                 # every metric, except where a value would round to 0.00
 SMALL_DECIMALS = ".5f"           # Data Output Intensity is typically 0.0001 to 0.05
 
-# Tab "Experiment Metrics", columns B to S. (key, label, tier, number format)
-SHEET_COLUMNS = [
-    ("platform", "Platform name", 1, None),
-    ("experiment_type", "Experiment Type", 1, None),
-    ("model", "Model Name", 1, None),
-    ("simulated_years", "Simulated Years", 1, DECIMALS),
-    ("core_hours", "Core-Hours", 1, DECIMALS),
-    ("data_output_gb", "Data Output [GB]", 1, DECIMALS),
-    ("energy_mj", "Energy Consumption [MJ]", 1, DECIMALS),
-    ("sypd", "SYPD", 2, DECIMALS),
-    ("qsypd", "QSYPD", 2, DECIMALS),
-    ("rsypd", "RSYPD", 2, DECIMALS),
-    ("parallelisation", "Parallelisation", 2, None),
-    ("data_output_intensity", "Data Output Intensity [GB/core-hour]", 2, SMALL_DECIMALS),
-    ("grid_points", "Number of Grid Points", 2, "d"),
-    ("complexity", "Complexity", 3, "d"),
-    ("data_output_cost", "Data Output Cost", 3, DECIMALS),
-    ("coupling_cost", "Coupling Cost", 3, DECIMALS),
-    ("memory_bloat", "Memory Bloat", 3, DECIMALS),
-    ("comments", "General Comments", 0, None),
+# Tab "Experiment Metrics": the measured columns, in two blocks because the centre types in the
+# columns before F and N to O (Number of Grid Points, Complexity). (key, label, tier, number format)
+PASTE_BLOCKS = [
+    ("F", [("core_hours", "Core-Hours", 1, DECIMALS),
+           ("data_output_gb", "Data Output [GB]", 1, DECIMALS),
+           ("energy_mj", "Energy Consumption [MJ]", 1, DECIMALS),
+           ("sypd", "SYPD", 2, DECIMALS),
+           ("qsypd", "QSYPD", 2, DECIMALS),
+           ("rsypd", "RSYPD", 2, DECIMALS),
+           ("parallelisation", "Parallelisation", 2, None),
+           ("data_output_intensity", "Data Output Intensity [GB/core-hour]", 2, SMALL_DECIMALS)]),
+    ("P", [("data_output_cost", "Data Output Cost", 3, DECIMALS),
+           ("coupling_cost", "Coupling Cost", 3, DECIMALS),
+           ("memory_bloat", "Memory Bloat", 3, DECIMALS),
+           ("comments", "General Comments", 0, None)]),
 ]
-EXPERIMENT_PASTE_CELL = "B8"
-
-# Tab "General Information": the modelling group table and the machines table.
-GROUP_COLUMNS = ["name", "location", "contact", "machines"]
-GROUP_PASTE_CELL = "A11"
-ENERGY_SOURCES = ["solar", "wind", "hydro", "gas", "nuclear", "others"]
-MACHINE_COLUMNS = ["name", "location", "pue", "emission_factor"] + ENERGY_SOURCES + ["energy_mix_source"]
-MACHINE_PASTE_CELL = "B17"
+METRICS = [metric for _, block in PASTE_BLOCKS for metric in block]
 
 EXPERIMENT_TYPES = {"production": "Production", "tuning": "Tuning", "discarded": "Discarded"}
-# CMIP7 source_type vocabulary, as in the spreadsheet's helper list.
-MODEL_TYPES = {"aer", "agcm", "aogcm", "bgc", "chem", "ism", "land", "ogcm", "rad", "reanalysis", "slab"}
 
 # --- Accounting constants ---
 
@@ -125,21 +113,14 @@ class CollectorError(Exception):
 # --- Configuration file ---
 
 SECTION_KEYS = {
-    "institute": {"name", "location", "contact"},
-    "machine": {"location", "cores_per_node", "pue", "emission_factor", "idle_power_w",
-                "accounting_csv", "solar", "wind", "hydro", "gas", "nuclear", "others",
-                "energy_mix_source"},
-    "model": {"type", "components", "grid_points", "complexity"},
-    "component": {"grid", "horizontal_points", "levels", "grid_points", "prognostic_variables",
-                  "restart", "executable", "processes"},
-    "simulation": {"machine", "model", "type", "members", "jobs", "jobs_file", "job_name", "since",
-                   "until", "users", "simulated_years", "years_per_job", "data_output", "all_output",
-                   "no_io_jobs", "no_io_years", "coupling", "standalone_core_hours",
-                   "energy", "energy_total", "energy_source", "core_hours", "parallelisation",
-                   "sypd", "qsypd", "rsypd", "data_output_cost", "coupling_cost", "memory_bloat"},
+    "machine": {"cores_per_node", "idle_power_w", "accounting_csv"},
+    "model": {"restart", "executables"},
+    "simulation": {"machine", "model", "type", "members", "jobs", "jobs_file", "job_name", "since", "until",
+                   "users", "simulated_years", "years_per_job", "data_output", "all_output",
+                   "chsy_no_io", "chsy_standalone", "energy", "energy_total", "energy_source"},
 }
 JOB_ID = r"^\d+(_\d+)?(\+\d+)?$"
-MEMBER_KEYS = ("jobs", "jobs_file", "job_name", "data_output", "all_output", "no_io_jobs")
+MEMBER_KEYS = ("jobs", "jobs_file", "job_name", "data_output", "all_output")
 
 
 def split_list(text):
@@ -183,46 +164,26 @@ def load_config(path):
         parser.read(path, encoding="utf-8")
     except configparser.Error as err:
         raise CollectorError(f"cannot read {path}: {err}")
-    errors = []
-    cfg = {"institute": {}, "machines": {}, "models": {}, "simulations": []}
-    components = {}
-    for name in parser.sections():
-        section = parser[name]
-        kind = name.split()[0]
+    errors, cfg = [], {"machines": {}, "models": {}, "simulations": []}
+    for title in parser.sections():
+        section, kind = parser[title], title.split()[0]
         if kind not in SECTION_KEYS:
-            errors.append(f"[{name}]: unknown section; use institute, machine, model, component or simulation")
+            hint = " (type that information in the spreadsheet instead)" if kind in ("institute", "component") else ""
+            errors.append(f"[{title}]: unknown section; use machine, model or simulation{hint}")
             continue
         for key in section:
             if key not in SECTION_KEYS[kind]:
                 close = difflib.get_close_matches(key, SECTION_KEYS[kind], 1)
-                hint = f" (did you mean {close[0]}?)" if close else ""
-                errors.append(f"[{name}]: unknown setting '{key}'{hint}")
-        if kind == "institute":
-            cfg["institute"] = dict(section)
-        elif kind == "machine":
-            load_machine(section, cfg, errors)
-        elif kind == "model":
-            load_model(section, cfg, errors)
-        elif kind == "component":
-            parts = name.split()
-            if len(parts) < 3:
-                errors.append(f"[{name}]: write [component MODEL_NAME COMPONENT_NAME]")
-                continue
-            components[(" ".join(parts[1:-1]), parts[-1])] = load_component(section, errors)
-    for (model, comp), values in components.items():
-        if model not in cfg["models"]:
-            errors.append(f"[component {model} {comp}]: there is no [model {model}]")
-        elif comp not in cfg["models"][model]["component_names"]:
-            errors.append(f"[component {model} {comp}]: '{comp}' is not listed in the components of [model {model}]")
-        else:
-            cfg["models"][model]["components"][comp] = values
-    for model, values in cfg["models"].items():
-        for comp in values["component_names"]:
-            if comp not in values["components"] and values.get("grid_points") is None:
-                errors.append(f"[model {model}] lists component '{comp}' but [component {model} {comp}] is missing")
-    for name in parser.sections():
-        if name.split()[0] == "simulation":
-            load_simulation(parser[name], cfg, errors)
+                hint = f" (did you mean {close[0]}?)" if close else " (if it is a spreadsheet value, type it there)"
+                errors.append(f"[{title}]: unknown setting '{key}'{hint}")
+        name = section_title(section, errors) if kind != "simulation" else ""
+        if kind == "machine" and name:
+            load_machine(section, name, cfg, errors)
+        elif kind == "model" and name:
+            load_model(section, name, cfg, errors)
+    for title in parser.sections():
+        if title.split()[0] == "simulation":
+            load_simulation(parser[title], cfg, errors)
     if not cfg["simulations"] and not errors:
         errors.append("no [simulation ...] section found")
     if errors:
@@ -238,41 +199,31 @@ def section_title(section, errors):
     return title
 
 
-def load_machine(section, cfg, errors):
-    name = section_title(section, errors)
-    if not name:
-        return
-    values = dict(section, name=name, cores_per_node=number(section, "cores_per_node", errors, int))
-    values.update({key: number(section, key, errors) for key in ("idle_power_w", "pue", "emission_factor")})
-    if not values["cores_per_node"] and not values.get("accounting_csv"):
+def load_machine(section, name, cfg, errors):
+    values = {"name": name, "accounting_csv": section.get("accounting_csv", ""),
+              "cores_per_node": number(section, "cores_per_node", errors, int),
+              "idle_power_w": number(section, "idle_power_w", errors)}
+    if not values["cores_per_node"] and not values["accounting_csv"]:
         errors.append(f"[{section.name}]: set cores_per_node, the physical cores of one node (without hyperthreads)")
     cfg["machines"][name] = values
 
 
-def load_model(section, cfg, errors):
-    name = section_title(section, errors)
-    if not name:
-        return
-    cfg["models"][name] = {
-        "name": name, "type": section.get("type", ""), "component_names": split_list(section.get("components")),
-        "components": {}, "grid_points": number(section, "grid_points", errors, int),
-        "complexity": number(section, "complexity", errors, int)}
-    if not cfg["models"][name]["component_names"] and cfg["models"][name]["grid_points"] is None:
-        errors.append(f"[{section.name}]: set components (or grid_points)")
+def load_model(section, name, cfg, errors):
+    """Optional: only the inputs of Memory Bloat. A model without this section is just a name."""
+    executables = parse_executables(section.get("executables"))
+    if executables is None:
+        errors.append(f"[{section.name}] executables: write path:processes for each, separated by commas or "
+                      f"spaces, such as /models/ifs.exe:595, /models/nemo.exe:187")
+    cfg["models"][name] = {"restart": section.get("restart", ""), "executables": executables or []}
 
 
-def load_component(section, errors):
-    values = {k: number(section, k, errors, int) for k in ("levels", "grid_points", "prognostic_variables", "processes")}
-    values.update(horizontal_points=None, restart=section.get("restart", ""), executable=section.get("executable", ""))
-    given = [section[key] for key in ("grid", "horizontal_points") if section.get(key)]
-    if len(given) > 1:
-        errors.append(f"[{section.name}]: use grid or horizontal_points, not both")
-    elif given:
-        try:
-            values["horizontal_points"] = horizontal_points(given[0])
-        except ValueError as err:
-            errors.append(f"[{section.name}]: {err}")
-    return values
+EXECUTABLE = re.compile(r"[\s,]*(.+?):(\d+)(?=[\s,]|$)")
+
+
+def parse_executables(text):
+    """[(path or size, processes)] from 'a.exe:595, b.exe:187' or 'a.exe:595 b.exe:187'; None if malformed."""
+    rest = EXECUTABLE.sub("", text or "").strip(" ,\t")
+    return None if rest else [(path.strip(), int(count)) for path, count in EXECUTABLE.findall(text or "")]
 
 
 def load_simulation(section, cfg, errors):
@@ -283,15 +234,15 @@ def load_simulation(section, cfg, errors):
     raw = dict(section)
     if raw.get("machine") not in cfg["machines"]:
         errors.append(f"{where}: machine '{raw.get('machine', '')}' has no [machine ...] section")
-    if raw.get("model") not in cfg["models"]:
-        errors.append(f"{where}: model '{raw.get('model', '')}' has no [model ...] section")
+    if not raw.get("model"):
+        errors.append(f"{where}: set model = NAME, the model name as in the spreadsheet")
     label = EXPERIMENT_TYPES.get(raw.get("type", "").strip().lower())
     if not label:
         errors.append(f"{where}: type must be production, tuning or discarded")
     selectors = [k for k in ("jobs", "jobs_file", "job_name") if raw.get(k)]
     if len(selectors) > 1:
         errors.append(f"{where}: use only one of {', '.join(selectors)}")
-    if not selectors and not raw.get("core_hours"):
+    if not selectors:
         errors.append(f"{where}: say which jobs belong to it with jobs, jobs_file or job_name")
     if raw.get("job_name") and not raw.get("since"):
         errors.append(f"{where}: job_name also needs since = YYYY-MM-DD (first day to search)")
@@ -299,29 +250,17 @@ def load_simulation(section, cfg, errors):
         errors.append(f"{where}: use simulated_years or years_per_job, not both")
     if not (raw.get("simulated_years") or raw.get("years_per_job")) and label != "Discarded":
         errors.append(f"{where}: set simulated_years (or years_per_job)")
-    numbers = {k: number(section, k, errors) for k in (
-        "simulated_years", "years_per_job", "no_io_years", "core_hours", "sypd", "qsypd", "rsypd",
-        "data_output_cost", "coupling_cost", "memory_bloat")}
+    numbers = {k: number(section, k, errors) for k in ("simulated_years", "years_per_job", "chsy_no_io", "chsy_standalone")}
     energy = {}
     for key in ("energy", "energy_total"):
         energy[key] = parse_quantity(raw.get(key, ""), ENERGY_UNITS)
         if raw.get(key) and energy[key] is None:
             errors.append(f"{where}: {key} = {raw[key]}: write a number with a unit, such as 6615 MJ")
-    coupling = raw.get("coupling", "").strip().lower()
-    if coupling not in ("", "none", "concurrent", "sequential"):
-        errors.append(f"{where}: coupling must be concurrent, sequential or none")
-    standalone = None
-    if raw.get("standalone_core_hours"):
-        try:
-            standalone = sum(float(item.split(":")[-1]) for item in split_list(raw["standalone_core_hours"]))
-        except ValueError:
-            errors.append(f"{where}: standalone_core_hours: write atm:1200, oce:800")
     for member in split_list(raw.get("members")) or [None]:
         sim = dict(raw, **numbers, **energy)
         if member is not None:
             sim.update({key: sim[key].replace("{member}", member) for key in MEMBER_KEYS if key in sim})
-        sim.update(name=f"{name}-{member}" if member else name, label=label, coupling=coupling,
-                   standalone_core_hours=standalone)
+        sim.update(name=f"{name}-{member}" if member else name, label=label)
         sim["job_ids"] = parse_job_ids(sim.get("jobs"), where, errors)
         if sim.get("jobs_file"):
             try:
@@ -330,31 +269,7 @@ def load_simulation(section, cfg, errors):
                 sim["job_ids"] = parse_job_ids(text, where, errors)
             except OSError as err:
                 errors.append(f"{where}: cannot read jobs_file: {err}")
-        sim["no_io_ids"] = parse_job_ids(sim.get("no_io_jobs"), where, errors)
-        if sim["no_io_ids"] and not sim.get("no_io_years"):
-            errors.append(f"{where}: no_io_jobs also needs no_io_years")
         cfg["simulations"].append(sim)
-
-
-# --- Grids (Guide, Annex) ---
-
-GRID_FORMULAS = [
-    (r"^(\d+)$", lambda points: points),                       # already a number of points
-    (r"^F(\d+)$", lambda n: 8 * n ** 2),                       # regular / full Gaussian
-    (r"^O(\d+)$", lambda n: 4 * n * (n + 9)),                  # octahedral reduced Gaussian
-    (r"^R0*(\d+)B0*(\d+)$", lambda n, m: 20 * n ** 2 * 4 ** m),  # icosahedral
-    (r"^(\d+)\s*X\s*(\d+)$", lambda lon, lat: lon * lat),
-]
-
-
-def horizontal_points(grid):
-    """Horizontal points of a grid: a plain number, or a name with the formulas of the Guide's Annex."""
-    for pattern, formula in GRID_FORMULAS:
-        match = re.match(pattern, grid.strip().upper())
-        if match:
-            return formula(*map(int, match.groups()))
-    raise ValueError(f"grid '{grid}' is not recognised: write a number of points, or a grid such as "
-                     f"F320, O1280, R2B8 or 362x332")
 
 
 # --- Accounting ---
@@ -477,18 +392,21 @@ def component_energy(alloc, steps):
 
 
 def component_memory(steps, nodes, min_step_s):
-    """(bytes, reason): AveRSS x NTasks of the model step, the longest of those with most tasks."""
-    candidates = [(to_int(s.get("NTasks")), to_int(s.get("ElapsedRaw")), parse_memory(s.get("AveRSS")))
-                  for s in steps if s["step"] != "extern"]
-    candidates = [c for c in candidates if c[0] and c[2]]
-    if not candidates:
+    """(bytes, reason): memory in use, AveRSS x NTasks of the model step (the longest of the numbered steps with
+    most tasks) plus that of the batch step. With mpirun the batch step holds the ranks of the first node; with
+    srun it holds only the job script."""
+    measured = lambda step: (to_int(step.get("NTasks")), to_int(step.get("ElapsedRaw")), parse_memory(step.get("AveRSS")))
+    usable = lambda kind: [m for m in (measured(s) for s in steps if kind(s["step"])) if m[0] and m[2]]
+    model, batch = usable(str.isdigit), usable(lambda name: name == "batch")
+    if not model and not batch:
         return None, "Slurm recorded no memory use (AveRSS) for this job"
-    tasks, elapsed, average = max(candidates)
+    tasks, elapsed, average = max(model) if model else (0, batch[0][1], 0)
     if elapsed < min_step_s:
         return None, f"the model step ran {elapsed} s, shorter than Slurm's memory sampling"
-    if tasks < nodes:
-        return None, "the model was not started with srun, so Slurm only saw part of its memory"
-    return tasks * average, ""
+    if tasks + sum(b[0] for b in batch) < nodes:
+        return None, ("the model was not started through Slurm (srun, or mpirun with Slurm support), so Slurm "
+                      "only saw part of its memory")
+    return tasks * average + sum(b[0] * b[2] for b in batch), ""
 
 
 def rows_to_jobs(rows, min_step_s, cores_per_node):
@@ -718,45 +636,23 @@ def resolve_size(spec, cache):
 
 # --- Metrics ---
 
-def model_static(model, sizes):
-    """Metrics that depend only on the model: grid points, complexity, Mi and Mo."""
-    why, estimated, points, variables, instructions, restarts = {}, False, [], [], [], []
-    missing = [n for n in model["component_names"] if n not in model["components"]] or (
-        [] if model["components"] else ["(none listed)"])
-    if missing:
-        detail = f"component {missing[0]} has no settings"
-        why.update(grid_points=detail, mi=detail, mo=detail, complexity=f"optional: {detail}")
-        points, variables, instructions, restarts = [None], [None], [None], [None]
-    for name, comp in model["components"].items():
-        gc = comp["grid_points"]
-        if gc is None and comp["horizontal_points"] is not None and comp["levels"] is not None:
-            gc = comp["horizontal_points"] * comp["levels"]
-        if gc is None:
-            why["grid_points"] = f"component {name}: set grid (or horizontal_points) and levels"
-        restart, restart_why = resolve_size(comp["restart"], sizes)
-        if restart is None:
-            why.setdefault("mo", f"component {name}: restart {restart_why}")
-        vc = comp["prognostic_variables"]
-        if vc is None and restart is not None and gc:
-            vc, estimated = restart / float(gc) / 8.0, True      # Guide, Tier 3 point 1.2
-        if vc is None:
-            why["complexity"] = f"optional: set prognostic_variables, or restart, for component {name}"
-        executable, executable_why = resolve_size(comp["executable"], sizes)
-        if executable is None:
-            why.setdefault("mi", f"component {name}: executable {executable_why}")
-        elif not comp["processes"]:
-            why.setdefault("mi", f"component {name}: processes is not set (how many processes run its executable)")
-        instructions.append(executable * comp["processes"] if executable is not None and comp["processes"] else None)
-        points.append(gc), restarts.append(restart), variables.append(vc)
-    complexity = total_or_none(variables)
-    out = {"grid_points": model["grid_points"] if model["grid_points"] is not None else total_or_none(points),
-           "complexity": model["complexity"] if model["complexity"] is not None else (
-               None if complexity is None else int(round(complexity))),
-           "mi": total_or_none(instructions), "mo": total_or_none(restarts), "why": why, "estimated": estimated}
-    for metric in ("grid_points", "complexity"):
-        if out[metric] is not None:
-            why.pop(metric, None)
-    return out
+def model_memory(model, sizes):
+    """(Mi, Mo, why-missing) for Memory Bloat: memory for instructions (executable size x processes)
+    and ideal memory (one restart set). Guide, Tier 3 point 4."""
+    if not model:
+        return None, None, "optional: add a [model ...] section with restart and executables"
+    restart, why = resolve_size(model["restart"], sizes)
+    if restart is None:
+        return None, None, f"optional: restart: {why}"
+    if not model["executables"]:
+        return None, restart, "optional: executables is not set (path:processes of each executable)"
+    instructions = 0.0
+    for path, processes in model["executables"]:
+        size, why = resolve_size(path, sizes)
+        if size is None:
+            return None, restart, f"executable {path}: {why}"
+        instructions += size * processes
+    return instructions, restart, ""
 
 
 def energy_of_jobs(jobs, idle_power_w):
@@ -780,10 +676,10 @@ def job_sizes(jobs):
     return collections.Counter(f"{j['cores']} cores + {j['gpus']} GPUs" if j["gpus"] else str(j["cores"]) for j in jobs)
 
 
-def evaluate_simulation(sim, model, machine, site, static, sizes):
+def evaluate_simulation(sim, machine, site, memory, sizes):
     """All per-simulation metrics; each is None when not available, with the reason in 'why'."""
-    jobs, notes = site.fetch(sim) if sim.get("job_ids") or sim.get("job_name") else ([], [])
-    res = {"name": sim["name"], "platform": machine["name"], "experiment_type": sim["label"], "model": model["name"],
+    jobs, notes = site.fetch(sim)
+    res = {"name": sim["name"], "platform": machine["name"], "experiment_type": sim["label"], "model": sim["model"],
            "why": {}, "notes": notes, "warnings": [], "jobs": jobs, "energy_source": "", "failed": None}
     completed, failed, active = ([j for j in jobs if j["kind"] == kind] for kind in ("completed", "failed", "active"))
     ran = completed + failed
@@ -797,17 +693,15 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
     res.update(n_completed=len(completed), n_failed=len(failed), n_active=len(active))
     warn_overlaps(ran, notes)
 
-    # Tier 1: simulated years and core-hours
+    # Simulated years: typed in the spreadsheet too, but every metric per year needs them.
     years = sim["years_per_job"] * len(completed) if sim.get("years_per_job") is not None else sim.get("simulated_years")
     put(res, "simulated_years", years if years is None or years > 0 else None,
         "not set for this discarded simulation" if years is None else "no completed job to count")
     years = res["simulated_years"]
-    from_jobs = sum(j["core_hours"] for j in counted) if counted else None
-    put(res, "core_hours", sim["core_hours"] if sim.get("core_hours") is not None else from_jobs,
-        "no finished jobs selected")
-    core_hours = res["core_hours"]
 
-    # Tier 1: data output (scientific data only). Tier 2: intensity uses all output.
+    # Tier 1: core-hours, data output (scientific data only), energy. Tier 2: intensity uses all output.
+    put(res, "core_hours", sum(j["core_hours"] for j in counted) if counted else None, "no finished jobs selected")
+    core_hours = res["core_hours"]
     bytes_out, data_why = resolve_size(sim.get("data_output", ""), sizes)
     put(res, "data_output_gb", None if bytes_out is None else bytes_out / 1e9, f"data_output: {data_why}")
     res["all_output_gb"], reason = res["data_output_gb"], "needs data output and core-hours"
@@ -819,11 +713,9 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
         notes.append("Data Output Intensity is a lower bound: all_output is not set, so only scientific data counts")
     all_gb = res["all_output_gb"]
     put(res, "data_output_intensity", all_gb / core_hours if all_gb is not None and core_hours else None, reason)
-
-    # Tier 1: energy
     evaluate_energy(sim, machine, site, counted, res)
 
-    # Tier 2: throughput. A given value is converted to seconds so that setups can be aggregated.
+    # Tier 2: throughput and parallelisation
     ready = lambda job: job["submit"] if job["eligible"] is None else job["eligible"]
     res["sec_run"] = sum(j["elapsed"] for j in completed) or None
     waits = [j["start"] - ready(j) for j in completed if j["start"] is not None and ready(j) is not None]
@@ -831,25 +723,22 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
     begin, end = min(known(ready(j) for j in ran), default=None), max(known(j["end"] for j in ran), default=None)
     res["sec_span"] = end - begin if begin is not None and end is not None and end > begin else None
     for metric, key in (("sypd", "sec_run"), ("qsypd", "sec_queue"), ("rsypd", "sec_span")):
-        if sim.get(metric) is not None and years:
-            res[key] = years * 86400.0 / sim[metric]
         put(res, metric, years * 86400.0 / res[key] if years and res[key] else None,
             "needs simulated years and at least one completed job")
-
-    # Tier 2: parallelisation
-    res["sizes"] = collections.Counter([sim["parallelisation"]]) if sim.get("parallelisation") else job_sizes(counted)
+    res["sizes"] = job_sizes(counted)
     put(res, "parallelisation", res["sizes"].most_common(1)[0][0] if res["sizes"] else None, "no finished jobs selected")
     if len(res["sizes"]) > 1:
         notes.append("job sizes vary (" + ", ".join(f"{k}: {v} jobs" for k, v in res["sizes"].most_common()) + ")")
 
-    for metric in ("grid_points", "complexity"):
-        put(res, metric, static[metric], static["why"].get(metric, "not set"))
-
-    # Tier 3
+    # Tier 3: the two costs are 1 - (reference core-hours per simulated year) / CHSY (Guide, points 2 and 3.1)
     res["chsy"] = chsy = sum(j["core_hours"] for j in completed) / years if completed and years else None
-    put(res, "data_output_cost", *data_output_cost(sim, site, chsy, notes))
-    put(res, "coupling_cost", *coupling_cost(sim, model, chsy))
-    put(res, "memory_bloat", *memory_bloat(sim, site, static, completed, notes))
+    for metric, key, how in (("data_output_cost", "chsy_no_io", "of the same run with I/O switched off"),
+                             ("coupling_cost", "chsy_standalone", "of each component running alone, summed "
+                                                                  "(concurrent coupling)")):
+        reason = f"optional: set {key}, the core-hours per simulated year {how}"
+        put(res, metric, 1.0 - sim[key] / chsy if sim.get(key) is not None and chsy else None,
+            reason if sim.get(key) is None else "needs simulated years and completed jobs")
+    put(res, "memory_bloat", *memory_bloat(site, memory, completed, notes))
     res["warnings"].extend(implausible_values(sim, res, bytes_out))
 
     if moved:      # for the Discarded row
@@ -860,29 +749,26 @@ def evaluate_simulation(sim, model, machine, site, static, sizes):
 
 def implausible_values(sim, res, bytes_out):
     """Warnings for metric values that cannot be right. The values are kept, so the user can check them."""
-    given = lambda key: "the given value" if sim.get(key) is not None else None
     found = []
     # Guide, Tier 3 points 2 and 3.1: both are 1 - (reference core-hours) / (core-hours of the run), so they are
     # below 1, and below 0 only if the reference (run without I/O, or standalone components) cost more.
-    for metric, label, reference, inputs in (
-            ("coupling_cost", "Coupling Cost", "the standalone components", "standalone_core_hours (core-hours per "
-                                                                           "simulated year of each standalone component)"),
-            ("data_output_cost", "Data Output Cost", "the run without I/O", "no_io_jobs and no_io_years")):
+    for metric, label, reference, key in (("coupling_cost", "Coupling Cost", "the standalone components", "chsy_standalone"),
+                                          ("data_output_cost", "Data Output Cost", "the run without I/O", "chsy_no_io")):
         value = res[metric]
         if value is not None and value >= 1:
             found.append(f"{label} is {value:.2f}, but the Guide defines it as 1 minus a ratio of core-hours, "
-                         f"so it is below 1: check {given(metric) or inputs}")
+                         f"so it is below 1: check {key}")
         elif value is not None and value < 0:
             found.append(f"{label} is {value:.2f}: it is negative only if {reference} cost more core-hours "
-                         f"than the run itself: check {given(metric) or inputs}")
+                         f"than the run itself: check {key}")
     if res["memory_bloat"] is not None and res["memory_bloat"] < 0:
         found.append(f"Memory Bloat is {res['memory_bloat']:.2f}: the model used less memory than its executables "
-                     f"take: check {given('memory_bloat') or 'executable and processes of each component'}")
+                     f"take: check executables (path:processes) in [model {sim['model']}]")
     speeds = [(m, res[m]) for m in ("sypd", "qsypd", "rsypd")]
     for (fast, a), (slow, b) in zip(speeds, speeds[1:]):
         if a is not None and b is not None and b > a * 1.001:
             found.append(f"{slow.upper()} ({b:.2f}) is higher than {fast.upper()} ({a:.2f}), but waiting can only "
-                         f"make it slower: check the given values, or jobs that overlap in time")
+                         f"make it slower: check jobs that overlap in time")
     if bytes_out == 0 and sim["label"] != "Discarded":
         found.append("Data Output is 0 GB: check that data_output points to the scientific output")
     return found
@@ -952,46 +838,17 @@ def examples(job_powers, limit=3):
     return text + (" ..." if len(job_powers) > limit else "")
 
 
-def data_output_cost(sim, site, chsy, notes):
-    """Guide, Tier 3 point 2: 1 - CHSY_without_io / CHSY. Returns (value, why-missing)."""
-    if sim.get("data_output_cost") is not None:
-        return sim["data_output_cost"], ""
-    if not (sim.get("no_io_ids") and chsy):
-        return None, "optional: needs a run without I/O (no_io_jobs and no_io_years)"
-    jobs, more_notes = site.fetch({"job_ids": sim["no_io_ids"]})
-    notes.extend(more_notes)
-    done = [j for j in jobs if j["kind"] == "completed"]
-    if not done:
-        return None, "no completed job among no_io_jobs"
-    return 1.0 - (sum(j["core_hours"] for j in done) / sim["no_io_years"]) / chsy, ""
-
-
-def coupling_cost(sim, model, chsy):
-    """Guide, Tier 3 point 3. Sequential coupling needs scaling curves, so its value is given."""
-    kind = sim.get("coupling")
-    if sim.get("coupling_cost") is not None:
-        return sim["coupling_cost"], ""
-    if kind == "none" or (len(model["component_names"]) < 2 and not kind):
-        return None, "not applicable: not a coupled model"
-    if kind == "sequential":
-        return None, "sequential coupling needs component scaling curves: set coupling_cost directly"
-    if kind == "concurrent" and sim.get("standalone_core_hours") and chsy:
-        return 1.0 - sim["standalone_core_hours"] / chsy, ""
-    return None, "optional: set coupling = concurrent and standalone_core_hours (per simulated year), or coupling_cost"
-
-
-def memory_bloat(sim, site, static, completed, notes):
-    """Guide, Tier 3 point 4: (Mr - Mi) / Mo."""
-    if sim.get("memory_bloat") is not None:
-        return sim["memory_bloat"], ""
+def memory_bloat(site, memory, completed, notes):
+    """Guide, Tier 3 point 4: (Mr - Mi) / Mo, with Mr the memory in use from Slurm. Returns (value, why-missing)."""
+    instructions, restart, why = memory
     used = [j["memory_bytes"] for j in completed if j["memory_bytes"]]
     if not used:
         return None, next((j["memory_reason"] for j in completed if j["memory_reason"]), "no completed job with memory data")
-    if static["mi"] is None or not static["mo"]:
-        return None, "optional: " + static["why"].get("mi", static["why"].get("mo", "restart size is 0"))
+    if instructions is None or not restart:
+        return None, why or "the restart size is 0"
     if site.uses_pss:
         notes.append("Slurm reports PSS, not RSS (UsePss): Memory Bloat subtracts more instructions than PSS holds")
-    return (statistics.median(used) - static["mi"]) / static["mo"], ""
+    return (statistics.median(used) - instructions) / restart, ""
 
 
 # --- Aggregation: one row per platform + experiment type + model ---
@@ -1022,7 +879,7 @@ def median_known(items, key):
 
 
 def aggregate(results, cfg):
-    """Build the rows of the Experiment Metrics tab."""
+    """One row per setup (platform + experiment type + model), as in the spreadsheet."""
     groups = {}
     for res in results:
         key = (res["platform"], res["experiment_type"], res["model"])
@@ -1058,15 +915,13 @@ def build_row(key, group, cfg):
     if own and (None in outputs or not row["core_hours"]):
         why["data_output_intensity"] = next((i["why"]["data_output_intensity"] for i in own
                                              if "data_output_intensity" in i["why"]), "not known for failed jobs")
-
-    source = own[0] if own else cfg["statics"].get(model_name, {})
-    for metric in ("grid_points", "complexity"):
-        put(row, metric, source.get(metric), own[0]["why"].get(metric, "") if own else "")
     for metric in ("data_output_cost", "coupling_cost", "memory_bloat"):
         put(row, metric, *median_known(own, metric))
+    chsy = [(i["chsy"], i["simulated_years"]) for i in own]
+    row["chsy"] = sum(c * y for c, y in chsy) / sum(y for _, y in chsy) if chsy and all(c for c, _ in chsy) else None
 
     if not own:
-        for metric, _, tier, _ in SHEET_COLUMNS:
+        for metric, _, tier, _ in METRICS:
             if tier and row.get(metric) is None:
                 why.setdefault(metric, "not known for failed jobs of production simulations")
     row["comments"] = build_comments(row, own, group, cfg, energies)
@@ -1105,9 +960,6 @@ def fill_energy(row, own, from_failed):
 def build_comments(row, own, group, cfg, energies):
     """Column S: what the Guide requests but the sheet has no column for, then the caveats."""
     parts = []
-    types = cfg["models"][row["model"]].get("type")
-    if types:
-        parts.append(f"model type: {types}")
     if energies["total"] is not None:
         parts.append(f"total energy (with idle): {energies['total']:.2f} MJ")
     if energies["sources"]:
@@ -1115,14 +967,14 @@ def build_comments(row, own, group, cfg, energies):
     idle = cfg["machines"][row["platform"]].get("idle_power_w")
     if idle is not None and energies["sources"]:
         parts.append(f"idle power: {idle:g} W/node")
+    if row["chsy"]:
+        parts.append(f"CHSY: {row['chsy']:.2f} core-hours per simulated year")
     lost = [i["failed"] for i in own if i["failed"]]
     if lost:
         hours = sum(f["core_hours"] for f in lost)
         parts.append(f"failed jobs: {sum(f['n'] for f in lost)} ({hours:.2f} core-hours), in the Discarded row")
     if group["failed"]:
         parts.append(f"includes failed jobs of production simulations: {sum(r['failed']['n'] for r in group['failed'])}")
-    if cfg["statics"].get(row["model"], {}).get("estimated"):
-        parts.append("complexity estimated from restart size")
     notes = list(dict.fromkeys(note for item in own for note in item["notes"]))
     return "; ".join(parts + notes + [f"cpmip_collect {TOOL_VERSION}, Guide {GUIDE_VERSION}"])
 
@@ -1140,36 +992,33 @@ def cell(row, key, spec):
     return re.sub(r"\s+", " ", str(value)).strip().replace('"', "'")
 
 
-def write_results(directory, rows, results, cfg):
+def paste_file(first_column, metrics):
+    return f"paste_columns_{first_column}_to_{chr(ord(first_column) + len(metrics) - 1)}.tsv"
+
+
+def write_results(directory, rows, results):
     os.makedirs(directory, exist_ok=True)
-
-    def write_tsv(name, lines):
-        path = os.path.join(directory, name)
+    pasted = []
+    for first, metrics in PASTE_BLOCKS:
+        path = os.path.join(directory, paste_file(first, metrics))
         with open(path, "w", encoding="utf-8") as handle:
-            handle.writelines("\t".join(line) + "\n" for line in lines)
-        return path
-
-    experiment = write_tsv("paste_experiment_metrics.tsv", ([cell(r, k, s) for k, _, _, s in SHEET_COLUMNS] for r in rows))
-    institute = dict(cfg["institute"], machines=", ".join(cfg["machines"]))
-    group = write_tsv("paste_modelling_group.tsv", [[cell(institute, k, None) for k in GROUP_COLUMNS]])
-    machine_format = {"pue": "g", "emission_factor": "g"}
-    machines = write_tsv("paste_machines.tsv", ([cell(m, k, machine_format.get(k)) for k in MACHINE_COLUMNS]
-                                                for m in cfg["machines"].values()))
+            handle.writelines("\t".join(cell(row, k, s) for k, _, _, s in metrics) + "\n" for row in rows)
+        pasted.append(path)
 
     per_simulation = os.path.join(directory, "per_simulation.csv")
     keys = ["name", "platform", "experiment_type", "model", "n_completed", "n_failed", "n_active", "simulated_years",
             "core_hours", "data_output_gb", "all_output_gb", "energy_mj", "energy_total_mj", "energy_source", "sypd",
-            "qsypd", "rsypd", "chsy", "parallelisation", "data_output_intensity", "grid_points", "complexity",
-            "data_output_cost", "coupling_cost", "memory_bloat"]
-    formats = {key: spec for key, _, _, spec in SHEET_COLUMNS}
-    formats.update(all_output_gb=DECIMALS, energy_total_mj=DECIMALS, chsy=DECIMALS)
+            "qsypd", "rsypd", "chsy", "parallelisation", "data_output_intensity", "data_output_cost", "coupling_cost",
+            "memory_bloat"]
+    formats = {key: spec for key, _, _, spec in METRICS}
+    formats.update(simulated_years=DECIMALS, all_output_gb=DECIMALS, energy_total_mj=DECIMALS, chsy=DECIMALS)
     with open(per_simulation, "w", newline="", encoding="utf-8") as handle:
         csv.writer(handle).writerows([keys] + [[cell(res, k, formats.get(k)) for k in keys] for res in results])
 
     provenance = os.path.join(directory, "provenance.json")
     with open(provenance, "w", encoding="utf-8") as handle:
         json.dump(build_provenance(rows, results), handle, indent=1)
-    return experiment, group, machines, per_simulation, provenance
+    return pasted, per_simulation, provenance
 
 
 PATH_TOKEN = re.compile(r"[^\s,;()\"']*/[^\s,;()\"']*")
@@ -1201,6 +1050,10 @@ def build_provenance(rows, results):
     }
 
 
+def setup_label(row):
+    return f"{row['platform']} | {row['experiment_type']} | {row['model']}"
+
+
 def print_report(rows, results):
     """Status of every metric, per setup, with the reason when a value is missing."""
     for res in results:
@@ -1211,14 +1064,14 @@ def print_report(rows, results):
         for warning in res["warnings"]:
             print(f"  WARNING: {warning}")
     for row in rows:
-        print(f"\n=== {row['platform']} | {row['experiment_type']} | {row['model']} " + "=" * 20)
-        tier = None
-        for key, label, this_tier, spec in SHEET_COLUMNS[3:-1]:
-            if this_tier != tier:
-                tier = this_tier
-                print(f"  Tier {tier}")
-            text = cell(row, key, spec)
-            print(f"    {label:38s} {text if text else '-':>16s}  {'' if text else row['why'].get(key, '')}")
+        years = cell(row, "simulated_years", DECIMALS) or "not known"
+        print(f"\n=== {setup_label(row)} " + "=" * 20)
+        print(f"  Simulated years (you type them in column E): {years}")
+        for first, metrics in PASTE_BLOCKS:
+            print(f"  Columns {first} to {chr(ord(first) + len(metrics) - 1)}")
+            for key, label, _, spec in (m for m in metrics if m[0] != "comments"):
+                text = cell(row, key, spec)
+                print(f"    {label:38s} {text if text else '-':>16s}  {'' if text else row['why'].get(key, '')}")
     count = sum(len(res["warnings"]) for res in results)
     if count:
         print(f"\n{count} WARNING{'S' if count > 1 else ''} above: some values cannot be right. "
@@ -1229,16 +1082,15 @@ def print_report(rows, results):
 
 def collect(cfg):
     """Evaluate every simulation and aggregate. Shared by check and run."""
-    sites, sizes = {}, {}
-    cfg["statics"] = {name: model_static(model, sizes) for name, model in cfg["models"].items()}
+    sites, sizes, memory = {}, {}, {}
     results = []
     for sim in cfg["simulations"]:
-        machine, model = cfg["machines"][sim["machine"]], cfg["models"][sim["model"]]
-        site = accounting_for(machine, sites)
+        machine = cfg["machines"][sim["machine"]]
+        if sim["model"] not in memory:
+            memory[sim["model"]] = model_memory(cfg["models"].get(sim["model"]), sizes)
         print(f"Reading accounting for {sim['name']} ...", flush=True)
-        results.append(evaluate_simulation(sim, model, machine, site, cfg["statics"][sim["model"]], sizes))
+        results.append(evaluate_simulation(sim, machine, accounting_for(machine, sites), memory[sim["model"]], sizes))
     flag_shared_jobs(results)
-    warn_config(cfg)
     return aggregate(results, cfg), results
 
 
@@ -1252,26 +1104,6 @@ def flag_shared_jobs(results):
                                 f"accounting cannot split a job shared by several simulations")
 
 
-def warn_config(cfg):
-    for machine in cfg["machines"].values():
-        for key in ("location", "pue", "emission_factor"):
-            if machine.get(key) in (None, ""):
-                print(f"warning: [machine {machine['name']}] {key} is not set (strongly recommended by the Guide)")
-        mix = [machine.get(k) for k in ENERGY_SOURCES]
-        try:
-            given = [float(v) for v in mix if v]
-        except ValueError:
-            print(f"warning: [machine {machine['name']}] the energy mix must be percentages")
-            continue
-        if given and abs(sum(given) - 100) > 1:
-            print(f"warning: [machine {machine['name']}] the energy mix adds up to {sum(given):g} %, not 100 %")
-    for model in cfg["models"].values():
-        unknown = [t for t in re.split(r"[\s,]+", model["type"].lower()) if t and t not in MODEL_TYPES]
-        if unknown or not model["type"]:
-            print(f"warning: [model {model['name']}] type should use the CMIP7 source types: "
-                  f"{', '.join(sorted(MODEL_TYPES))}")
-
-
 def cmd_check(args):
     rows, results = collect(load_config(args.config))
     print_report(rows, results)
@@ -1279,22 +1111,22 @@ def cmd_check(args):
 
 
 def cmd_run(args):
-    cfg = load_config(args.config)
-    rows, results = collect(cfg)
+    rows, results = collect(load_config(args.config))
     print_report(rows, results)
-    experiment, group, machines, per_simulation, provenance = write_results(args.output, rows, results, cfg)
+    pasted, per_simulation, provenance = write_results(args.output, rows, results)
     print(f"\nResults in {args.output}/")
-    print("In the spreadsheet, in this order (the first two fill the Platform dropdown):")
-    print(f"  1. Tab 'General Information', cell {GROUP_PASTE_CELL}: {group}")
-    print(f"  2. Tab 'General Information', cell {MACHINE_PASTE_CELL}: {machines}")
-    print(f"  3. Tab 'Experiment Metrics', cell {EXPERIMENT_PASTE_CELL}: {experiment}")
-    print("     Add rows to a table first if it has fewer free rows than the file. The file holds every setup,")
-    print("     so after adding one, paste it again over the rows you pasted before.")
-    print("  To bring a file in: select the cell, then File > Import > Upload, 'Replace data at selected cell',")
-    print("  separator Tab. Or copy it from a text editor. Do not copy from a terminal: it turns tabs into spaces.")
-    print(f"  Kept for your records: {per_simulation} and {provenance}")
-    print(f"  Metric definitions: {GUIDELINES}")
-    print(f"  Issues or doubts: {TASK_TEAM}, {CONTACT}")
+    print("In tab 'Experiment Metrics', each setup has its own row, where you type platform, experiment type,")
+    print("model, simulated years, grid points and complexity. The files have one line per setup, in this order:")
+    for number, row in enumerate(rows, 1):
+        print(f"  {number}. {setup_label(row)}")
+    for (first, _), path in zip(PASTE_BLOCKS, pasted):
+        print(f"Paste {path} at column {first} of the first of these rows.")
+    print("Keep the rows in the order above, or paste line by line. To bring a file in: select the cell, then")
+    print("File > Import > Upload, 'Replace data at selected cell', separator Tab. Or copy it from a text editor;")
+    print("not from a terminal, which turns tabs into spaces.")
+    print(f"Kept for your records: {per_simulation} and {provenance}")
+    print(f"Metric definitions: {GUIDELINES}")
+    print(f"Issues or doubts: {TASK_TEAM}, {CONTACT}")
 
 
 def ask(question, default="", required=True, check=None):
@@ -1326,16 +1158,6 @@ def needs_number(text):
     return None
 
 
-def needs_grid(text):
-    if text.lower() == "none":
-        return None
-    try:
-        horizontal_points(text)
-    except ValueError as err:
-        return str(err)
-    return None
-
-
 def needs_job_ids(text):
     errors = []
     parse_job_ids(text, "this list", errors)
@@ -1355,100 +1177,52 @@ def ask_value(lines, question, key):
 
 
 def existing_settings(path):
-    """Machines, models (with components and grid-less components) and simulations already in a
-    settings file, so that init can add a setup to it."""
+    """Machines, models and simulations already in a settings file, so that init can add a setup to it."""
     parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
     try:
         parser.read(path, encoding="utf-8")
     except configparser.Error as err:
         raise CollectorError(f"cannot read {path}: {err}")
-    found = {"machine": [], "model": {}, "simulation": []}
+    found = {"machine": [], "model": [], "simulation": [], "model sections": set()}
     for title in parser.sections():
         kind, _, name = title.partition(" ")
-        if kind == "model":
-            found["model"][name.strip()] = (split_list(parser[title].get("components")), set())
-        elif kind in found:
+        if kind in ("machine", "simulation"):
             found[kind].append(name.strip())
-    for title in parser.sections():
-        parts = title.split()
-        model = " ".join(parts[1:-1])
-        if parts[0] == "component" and model in found["model"] and parser[title].get("grid_points") == "0":
-            found["model"][model][1].add(parts[-1])
+        if kind == "model":
+            found["model sections"].add(name.strip())
+        model = name.strip() if kind == "model" else parser[title].get("model", "") if kind == "simulation" else ""
+        if model and model not in found["model"]:
+            found["model"].append(model)
     return found
 
 
-def ask_tier3(model_lines, component_lines, simulation_lines, gridless, has_component_grids):
-    """Tier 3 questions: the value if it is known, otherwise what the script needs to compute it."""
-    print("\n--- Tier 3 metrics ---")
-    print("If you know a value, type it. If not, press Enter: you are then asked what the")
-    print("script needs to compute it, and pressing Enter again leaves that metric blank.\n")
-    components = list(component_lines)
-    grid_components = [c for c in components if c not in gridless]
-    restarts = {}
+def needs_executables(text):
+    return None if parse_executables(text) else "Write path:processes for each executable, such as /models/ifs.exe:595"
 
+
+def ask_tier3(model, model_lines, simulation_lines):
+    """Tier 3: the script only computes the ratios. Model inputs go in model_lines, None if already in the file."""
+    print("\n--- Tier 3 metrics (press Enter to skip any) ---")
+    print("Data Output Cost: the share of the computing cost caused by writing output. It is")
+    print("1 - (CHSY without I/O) / CHSY, where CHSY is core-hours per simulated year, so it needs")
+    print("the same experiment run again with I/O switched off.")
+    ask_value(simulation_lines, "Core-hours per simulated year of the run without I/O", "chsy_no_io")
+    print("\nCoupling Cost: the share of the computing cost lost to coupling and load imbalance. With")
+    print("concurrent coupling (components on separate cores, external coupler, MPMD) it is")
+    print("1 - (sum of the standalone CHSY of the components) / CHSY. Sequential coupling (components")
+    print("take turns on the same cores, SPMD) needs scaling curves: type its value in the spreadsheet.")
+    ask_value(simulation_lines, "Sum of the core-hours per simulated year of each component running alone",
+              "chsy_standalone")
+    print("\nMemory Bloat: (memory in use - executable size x processes) / restart size. Slurm gives the")
+    print("memory in use; the script measures the files.")
     if model_lines is None:
-        print("Complexity and the Memory Bloat inputs belong to the model, which is already in the settings file:")
-        print("edit its sections there to add or change them.\n")
-    elif ask_value(model_lines, "Complexity: total prognostic variables of the model", "complexity"):
-        pass
-    else:
-        for comp in components:
-            if comp in gridless:
-                component_lines[comp].append("prognostic_variables = 0")
-                continue
-            count = ask(f"{comp}: number of prognostic variables", required=False, check=needs_number)
-            if count:
-                component_lines[comp].append(f"prognostic_variables = {count}")
-            elif has_component_grids:
-                restarts[comp] = ask(f"{comp}: one restart set (folder or size), to estimate it", required=False)
-
-    if ask_value(simulation_lines, "Memory Bloat (ratio)", "memory_bloat"):
-        pass
-    elif model_lines is not None and answer_yes("Compute Memory Bloat from the executables and restart files?"):
-        for comp in components:
-            component_lines[comp].append(f"executable = {ask(f'{comp}: path of the executable')}")
-            component_lines[comp].append(f"processes = {ask(f'{comp}: number of processes', check=needs_number)}")
-            if comp in gridless:
-                restarts[comp] = "0 GB"
-            elif not restarts.get(comp):
-                restarts[comp] = ask(f"{comp}: one restart set (folder or size)")
-    for comp, restart in restarts.items():
-        if restart:
-            component_lines[comp].append(f"restart = {restart}")
-
-    print("\nData Output Cost: the share of the computing cost caused by writing output.")
-    print("It is 1 - (core-hours per simulated year without I/O) / (core-hours per simulated year),")
-    print("so it needs the same experiment run again with I/O switched off.")
-    if not ask_value(simulation_lines, "Data Output Cost (ratio)", "data_output_cost"):
-        jobs = ask("Job IDs of the same run with I/O switched off", required=False, check=needs_job_ids)
-        if jobs:
-            simulation_lines += [f"no_io_jobs = {jobs}",
-                                 f"no_io_years = {ask('Simulated years of that run', check=needs_number)}"]
-
-    if len(components) < 2:
+        print(f"[model {model}] is already in the settings file: edit restart and executables there.")
         return
-    print("\nCoupling Cost: the share of the computing cost lost to coupling and load imbalance.")
-    print("Concurrent coupling: components run side by side on separate cores (external coupler, MPMD).")
-    print("  It is 1 - (sum of the standalone core-hours of each component) / (core-hours of the coupled run).")
-    print("Sequential coupling: components take turns on the same cores (integrated coupling, SPMD).")
-    print("  It needs the scaling curves of the components, so you give the value yourself.")
-    if ask_value(simulation_lines, "Coupling Cost (ratio)", "coupling_cost"):
-        return
-    coupling = ask("Coupling: concurrent, sequential or none", required=False,
-                   check=one_of("concurrent", "sequential", "none")).lower()
-    if not coupling:
-        return
-    simulation_lines.append(f"coupling = {coupling}")
-    if coupling == "sequential":
-        print("  Sequential coupling needs component scaling curves, so the script cannot compute it.")
-    elif coupling == "concurrent":
-        print("  Core-hours per simulated year of each component running alone:")
-        hours = [(c, ask(f"{c}: standalone core-hours per simulated year", required=False, check=needs_number))
-                 for c in grid_components]
-        if all(value for _, value in hours):
-            simulation_lines.append("standalone_core_hours = " + ", ".join(f"{c}:{v}" for c, v in hours))
-        else:
-            print("  Needed for every component, so Coupling Cost stays blank.")
+    restart = ask("One restart set of all components (folder, glob or a size such as 120 GB)", required=False)
+    if restart:
+        model_lines += [f"[model {model}]", f"restart = {restart}",
+                        f"executables = {ask('Executables, as path:processes, comma separated', check=needs_executables)}",
+                        ""]
 
 
 def in_file(names):
@@ -1457,63 +1231,32 @@ def in_file(names):
 
 def cmd_init(args):
     adding = os.path.exists(args.config) and not args.force
-    existing = existing_settings(args.config) if adding else {"machine": [], "model": {}, "simulation": []}
+    existing = existing_settings(args.config) if adding else {"machine": [], "model": [], "simulation": [],
+                                                              "model sections": set()}
     settings = SlurmAccounting({"name": ""})
-    print("Answer a few questions; a value in [brackets] is used if you press Enter.")
+    print("Answer a few questions; a value in [brackets] is used if you press Enter. Everything the script")
+    print("does not measure (institute, machine details, model, resolution, complexity) you type in the")
+    print("spreadsheet directly.")
     if settings.energy_plugin:
         print(f"This machine reports energy through Slurm with: {settings.energy_plugin}.")
-    lines = []
+    lines = ["; CPMIP collection settings. Full list of options: example_cpmip.ini", ""]
     if adding:
+        lines = []
         print(f"\n{args.config} exists, so this adds a new setup to it. Use --force to start a new file instead.")
-    else:
-        print("\n--- Institute ---")
-        lines += ["; CPMIP collection settings. Full list of options: example_cpmip.ini", "",
-                  "[institute]", f"name = {ask('Modelling group name')}", f"location = {ask('Group location (city, country)')}",
-                  f"contact = {ask('Contact email for the Task Team')}", ""]
 
     print("\n--- Machine ---")
     default = existing["machine"][0] if existing["machine"] else settings.settings.get("ClusterName", "")
-    machine = ask("Machine name" + in_file(existing["machine"]), default)
+    machine = ask("Machine name, as in the spreadsheet" + in_file(existing["machine"]), default)
     if machine not in existing["machine"]:
-        lines += [f"[machine {machine}]", f"location = {ask('Machine location (city, country)')}",
-                  f"cores_per_node = {ask('Physical cores per node, without hyperthreads', check=needs_number)}",
-                  f"pue = {ask('Power Usage Effectiveness (PUE) of the centre', check=needs_number)}",
-                  f"emission_factor = {ask('Emission factor, kg CO2/MWh', check=needs_number)}"]
-        idle = ask("Idle power per node in W", required=False, check=needs_number)
-        lines.append(f"idle_power_w = {idle}" if idle else "; idle_power_w = 250    ; needed for dynamic energy")
-        if answer_yes(f"Can you provide the energy mix ({', '.join(ENERGY_SOURCES)}, in %)?"):
-            shares = [(source, ask(f"{source.capitalize()} (%)", required=False, check=needs_number)) for source in ENERGY_SOURCES]
-            lines += [f"{source} = {share}" for source, share in shares if share]
-            lines.append(f"energy_mix_source = {ask('Where do these numbers come from (link or reference)')}")
-        lines.append("")
-
-    print("\n--- Model ---")
-    print("Each model, configuration or resolution is its own model, with its own row in the spreadsheet.")
-    model = ask("Model name, as in the spreadsheet (e.g. EC-Earth3-SR)" + in_file(existing["model"]))
-    if model in existing["model"]:
-        components, gridless = existing["model"][model]
-        model_lines, component_lines, total = None, {comp: [] for comp in components}, True
-        print(f"  Using [model {model}] from {args.config}.")
-    else:
-        components = split_list(ask("Components, comma separated (e.g. atm, oce)"))
-        model_lines = [f"[model {model}]", f"type = {ask('Model type (aogcm, agcm, ogcm, ...)')}",
-                       f"components = {', '.join(components)}"]
-        total = ask("Number of Grid Points (Resolution): total 3D points of the model. Press Enter to give them per component",
-                    required=False, check=needs_number)
-        component_lines = {comp: [] for comp in components}
-        gridless = set()
-        if total:
-            model_lines.append(f"grid_points = {total}")
-        else:
-            for comp in components:
-                grid = ask(f"{comp}: grid (F320, O1280, R2B8, 362x332), number of horizontal points, or none", check=needs_grid)
-                if grid.lower() == "none":
-                    gridless.add(comp)
-                    component_lines[comp].append("grid_points = 0")
-                else:
-                    component_lines[comp] += [f"grid = {grid}", f"levels = {ask(f'{comp}: vertical levels', check=needs_number)}"]
+        lines += [f"[machine {machine}]",
+                  f"cores_per_node = {ask('Physical cores per node, without hyperthreads', check=needs_number)}"]
+        idle = ask("Idle power per node in W, needed for dynamic energy", required=False, check=needs_number)
+        lines += [f"idle_power_w = {idle}" if idle else "; idle_power_w = 250    ; needed for dynamic energy", ""]
 
     print("\n--- Experiment ---")
+    print("A setup is a platform, an experiment type and a model: each model, configuration or resolution")
+    print("has its own row in the spreadsheet.")
+    model = ask("Model name, as in the spreadsheet (e.g. EC-Earth3-SR)" + in_file(existing["model"]))
     name = ask("Simulation name (e.g. historical-r1)" + in_file(existing["simulation"]),
                check=lambda text: f"{text} is already in {args.config}" if text in existing["simulation"] else None)
     selection = ask("Job IDs (comma separated), or a job name pattern such as a1b2_*_SIM")
@@ -1525,16 +1268,15 @@ def cmd_init(args):
         simulation_lines += [f"job_name = {selection}", f"since = {ask('First day to search for jobs (YYYY-MM-DD)')}"]
     simulation_lines += [f"simulated_years = {ask('Simulated years', check=needs_number)}",
                          f"data_output = {ask('Folder with the scientific output, or a size such as 7500 GB')}"]
+    everything = ask("Folder with everything the run wrote (output, restarts, logs), for Data Output Intensity",
+                     required=False)
+    if everything:
+        simulation_lines.append(f"all_output = {everything}")
 
+    model_lines = None if model in existing["model sections"] else []
     if answer_yes("Do you want to report the Tier 3 metrics as well?"):
-        ask_tier3(model_lines, component_lines, simulation_lines, gridless, not total)
-
-    if model_lines is not None:
-        lines += model_lines + [""]
-        for comp, values in component_lines.items():
-            if values:
-                lines += [f"[component {model} {comp}]"] + values + [""]
-    lines += simulation_lines + [""]
+        ask_tier3(model, model_lines, simulation_lines)
+    lines += (model_lines or []) + simulation_lines + [""]
     with open(args.config, "a" if adding else "w", encoding="utf-8", errors="replace") as handle:
         handle.write(("\n" if adding else "") + "\n".join(lines))
     print(f"\n{'Added to' if adding else 'Wrote'} {args.config}. Next:  {next_command('check')}")
@@ -1553,12 +1295,12 @@ def main(argv=None):
         print(json.dumps(measure_paths(argv[1])))
         return 0
     safe_terminal_output()
-    parser = argparse.ArgumentParser(description="Collect the CMIP7 CPMIP metrics for the Task Team spreadsheet.")
+    parser = argparse.ArgumentParser(description="Measure the CMIP7 CPMIP metrics that come from Slurm accounting and disk usage.")
     parser.add_argument("--version", action="version", version=f"cpmip_collect {TOOL_VERSION} (User Guide {GUIDE_VERSION})")
     commands = parser.add_subparsers(dest="command")
     for name, text in (("init", "create the settings file by answering questions"),
-                       ("check", "show what can be collected, without writing anything"),
-                       ("run", "collect and write the results")):
+                       ("check", "show what can be measured, without writing anything"),
+                       ("run", "measure and write the results")):
         sub = commands.add_parser(name, help=text)
         sub.add_argument("--config", default="cpmip.ini", help="settings file (default: cpmip.ini)")
         sub.add_argument("--ssh", metavar="HOST", help="run on this host through ssh (the settings and results stay here)")
