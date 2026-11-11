@@ -5,12 +5,12 @@ cpmip_collect.py - measure the CMIP7 CPMIP metrics that come from Slurm accounti
 The CMIP7 spreadsheet asks for values a modelling centre knows (platform, model, simulated
 years, resolution, complexity, ...), which you type in directly, and for values that must be
 measured. This script measures the second kind for each setup (platform + experiment type +
-model) and writes them in two blocks to paste into the tab "Experiment Metrics": columns F to M
-(Tier 1 and 2) and columns P to S (Tier 3 and comments). Definitions: Guidelines, version 1.5.
+model), by tier, and also gives CHSY, core-hours per simulated year. Definitions: Guidelines,
+version 1.5.
 
     python3 cpmip_collect.py init     answer a few questions, creates (or adds to) cpmip.ini
     python3 cpmip_collect.py check    shows what can be measured, writes nothing
-    python3 cpmip_collect.py run      writes the results to cpmip_results/
+    python3 cpmip_collect.py run      also saves them in cpmip_results/
 
 Add --ssh HOST to run it from your laptop against a cluster, for example:
 
@@ -24,8 +24,8 @@ CMIP7 Energy Consumption and Carbon Footprint Task Team: https://wcrp-cmip.org/c
 Issues or doubts: energy-carbon-questionnaire@wcrp-cmip.org
 CMIP6 CPMIP paper:  https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html
 
-Maintainers: the spreadsheet columns are defined only in PASTE_BLOCKS. Each metric formula is
-in evaluate_simulation() or build_row().
+Maintainers: the reported metrics are defined only in METRICS. Each metric formula is in
+evaluate_simulation() or build_row().
 """
 
 import argparse
@@ -58,23 +58,21 @@ TASK_TEAM = "CMIP7 Energy Consumption and Carbon Footprint Task Team"
 DECIMALS = ".2f"                 # every metric, except where a value would round to 0.00
 SMALL_DECIMALS = ".5f"           # Data Output Intensity is typically 0.0001 to 0.05
 
-# Tab "Experiment Metrics": the measured columns, in two blocks because the centre types in the
-# columns before F and N to O (Number of Grid Points, Complexity). (key, label, tier, number format)
-PASTE_BLOCKS = [
-    ("F", [("core_hours", "Core-Hours", 1, DECIMALS),
-           ("data_output_gb", "Data Output [GB]", 1, DECIMALS),
-           ("energy_mj", "Energy Consumption [MJ]", 1, DECIMALS),
-           ("sypd", "SYPD", 2, DECIMALS),
-           ("qsypd", "QSYPD", 2, DECIMALS),
-           ("rsypd", "RSYPD", 2, DECIMALS),
-           ("parallelisation", "Parallelisation", 2, None),
-           ("data_output_intensity", "Data Output Intensity [GB/core-hour]", 2, SMALL_DECIMALS)]),
-    ("P", [("data_output_cost", "Data Output Cost", 3, DECIMALS),
-           ("coupling_cost", "Coupling Cost", 3, DECIMALS),
-           ("memory_bloat", "Memory Bloat", 3, DECIMALS),
-           ("comments", "General Comments", 0, None)]),
+# The measured metrics, as the Guide groups them. (key, label, tier, number format)
+METRICS = [
+    ("core_hours", "Core-Hours", 1, DECIMALS),
+    ("data_output_gb", "Data Output [GB]", 1, DECIMALS),
+    ("energy_mj", "Energy Consumption [MJ]", 1, DECIMALS),
+    ("sypd", "SYPD", 2, DECIMALS),
+    ("qsypd", "QSYPD", 2, DECIMALS),
+    ("rsypd", "RSYPD", 2, DECIMALS),
+    ("parallelisation", "Parallelisation", 2, None),
+    ("data_output_intensity", "Data Output Intensity [GB/core-hour]", 2, SMALL_DECIMALS),
+    ("data_output_cost", "Data Output Cost", 3, DECIMALS),
+    ("coupling_cost", "Coupling Cost", 3, DECIMALS),
+    ("memory_bloat", "Memory Bloat", 3, DECIMALS),
 ]
-METRICS = [metric for _, block in PASTE_BLOCKS for metric in block]
+CHSY = ("chsy", "CHSY [core-hours per simulated year]", 0, DECIMALS)      # not asked by the Guide
 
 EXPERIMENT_TYPES = {"production": "Production", "tuning": "Tuning", "discarded": "Discarded"}
 
@@ -89,7 +87,6 @@ FAILED_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED",
 NO_VAL_ENERGY = 2 ** 63          # Slurm writes huge NO_VAL numbers when there is no reading
 SHORT_JOB_S = 120                # a shorter job with no energy reading counts as zero energy
 DEFAULT_GATHER_S = 30            # Slurm's default accounting sampling period
-OVERLAP_MARGIN_S = 60
 SIZE_TIMEOUT_S = 7200            # walking a large output tree over ssh can take a while
 REMOTE_SIZE_COMMAND = "_remote_size"
 ENERGY_METHODS = {
@@ -115,12 +112,11 @@ class CollectorError(Exception):
 SECTION_KEYS = {
     "machine": {"cores_per_node", "idle_power_w", "accounting_csv"},
     "model": {"restart", "executables"},
-    "simulation": {"machine", "model", "type", "members", "jobs", "jobs_file", "job_name", "since", "until",
+    "simulation": {"machine", "model", "type", "jobs", "jobs_file", "job_name", "since", "until",
                    "users", "simulated_years", "years_per_job", "data_output", "all_output",
                    "chsy_no_io", "chsy_standalone", "energy", "energy_total", "energy_source"},
 }
 JOB_ID = r"^\d+(_\d+)?(\+\d+)?$"
-MEMBER_KEYS = ("jobs", "jobs_file", "job_name", "data_output", "all_output")
 
 
 def split_list(text):
@@ -256,20 +252,16 @@ def load_simulation(section, cfg, errors):
         energy[key] = parse_quantity(raw.get(key, ""), ENERGY_UNITS)
         if raw.get(key) and energy[key] is None:
             errors.append(f"{where}: {key} = {raw[key]}: write a number with a unit, such as 6615 MJ")
-    for member in split_list(raw.get("members")) or [None]:
-        sim = dict(raw, **numbers, **energy)
-        if member is not None:
-            sim.update({key: sim[key].replace("{member}", member) for key in MEMBER_KEYS if key in sim})
-        sim.update(name=f"{name}-{member}" if member else name, label=label)
-        sim["job_ids"] = parse_job_ids(sim.get("jobs"), where, errors)
-        if sim.get("jobs_file"):
-            try:
-                with open(sim["jobs_file"], encoding="utf-8") as handle:
-                    text = "\n".join(line for line in handle if not line.lstrip().startswith("#"))
-                sim["job_ids"] = parse_job_ids(text, where, errors)
-            except OSError as err:
-                errors.append(f"{where}: cannot read jobs_file: {err}")
-        cfg["simulations"].append(sim)
+    sim = dict(raw, **numbers, **energy, name=name, label=label)
+    sim["job_ids"] = parse_job_ids(sim.get("jobs"), where, errors)
+    if sim.get("jobs_file"):
+        try:
+            with open(sim["jobs_file"], encoding="utf-8") as handle:
+                text = "\n".join(line for line in handle if not line.lstrip().startswith("#"))
+            sim["job_ids"] = parse_job_ids(text, where, errors)
+        except OSError as err:
+            errors.append(f"{where}: cannot read jobs_file: {err}")
+    cfg["simulations"].append(sim)
 
 
 # --- Accounting ---
@@ -691,7 +683,6 @@ def evaluate_simulation(sim, machine, site, memory, sizes):
     counted = completed if sim["label"] == "Production" else ran
     moved = failed if sim["label"] == "Production" else []
     res.update(n_completed=len(completed), n_failed=len(failed), n_active=len(active))
-    warn_overlaps(ran, notes)
 
     # Simulated years: typed in the spreadsheet too, but every metric per year needs them.
     years = sim["years_per_job"] * len(completed) if sim.get("years_per_job") is not None else sim.get("simulated_years")
@@ -715,13 +706,13 @@ def evaluate_simulation(sim, machine, site, memory, sizes):
     put(res, "data_output_intensity", all_gb / core_hours if all_gb is not None and core_hours else None, reason)
     evaluate_energy(sim, machine, site, counted, res)
 
-    # Tier 2: throughput and parallelisation
+    # Tier 2: throughput, with the jobs taken as running one after the other. QSYPD adds the scheduler's queue time
+    # (start - eligible, or - submitted) to the run time of completed jobs; RSYPD also counts failed jobs.
     ready = lambda job: job["submit"] if job["eligible"] is None else job["eligible"]
+    queued = lambda job: max(0, job["start"] - ready(job)) if job["start"] is not None and ready(job) is not None else 0
     res["sec_run"] = sum(j["elapsed"] for j in completed) or None
-    waits = [j["start"] - ready(j) for j in completed if j["start"] is not None and ready(j) is not None]
-    res["sec_queue"] = res["sec_run"] + sum(max(0, w) for w in waits) if res["sec_run"] else None
-    begin, end = min(known(ready(j) for j in ran), default=None), max(known(j["end"] for j in ran), default=None)
-    res["sec_span"] = end - begin if begin is not None and end is not None and end > begin else None
+    res["sec_queue"] = sum(j["elapsed"] + queued(j) for j in completed) or None
+    res["sec_span"] = sum(j["elapsed"] + queued(j) for j in ran) or None
     for metric, key in (("sypd", "sec_run"), ("qsypd", "sec_queue"), ("rsypd", "sec_span")):
         put(res, metric, years * 86400.0 / res[key] if years and res[key] else None,
             "needs simulated years and at least one completed job")
@@ -764,23 +755,9 @@ def implausible_values(sim, res, bytes_out):
     if res["memory_bloat"] is not None and res["memory_bloat"] < 0:
         found.append(f"Memory Bloat is {res['memory_bloat']:.2f}: the model used less memory than its executables "
                      f"take: check executables (path:processes) in [model {sim['model']}]")
-    speeds = [(m, res[m]) for m in ("sypd", "qsypd", "rsypd")]
-    for (fast, a), (slow, b) in zip(speeds, speeds[1:]):
-        if a is not None and b is not None and b > a * 1.001:
-            found.append(f"{slow.upper()} ({b:.2f}) is higher than {fast.upper()} ({a:.2f}), but waiting can only "
-                         f"make it slower: check jobs that overlap in time")
     if bytes_out == 0 and sim["label"] != "Discarded":
         found.append("Data Output is 0 GB: check that data_output points to the scientific output")
     return found
-
-
-def warn_overlaps(jobs, notes):
-    """Jobs of one simulation should run one after the other."""
-    timed = sorted((j for j in jobs if j["start"] is not None and j["end"] is not None), key=lambda j: j["start"])
-    overlaps = sum(1 for a, b in zip(timed, timed[1:]) if b["start"] < a["end"] - OVERLAP_MARGIN_S)
-    if overlaps:
-        notes.append(f"{overlaps} jobs overlap in time. If these are ensemble members, list them with "
-                     f"members = ... and {{member}} in the job name, or RSYPD will be wrong")
 
 
 def evaluate_energy(sim, machine, site, counted, res):
@@ -918,18 +895,19 @@ def build_row(key, group, cfg):
     for metric in ("data_output_cost", "coupling_cost", "memory_bloat"):
         put(row, metric, *median_known(own, metric))
     chsy = [(i["chsy"], i["simulated_years"]) for i in own]
-    row["chsy"] = sum(c * y for c, y in chsy) / sum(y for _, y in chsy) if chsy and all(c for c, _ in chsy) else None
+    put(row, "chsy", sum(c * y for c, y in chsy) / sum(y for _, y in chsy) if chsy and all(c for c, _ in chsy) else None,
+        "needs simulated years and completed jobs")
 
     if not own:
-        for metric, _, tier, _ in METRICS:
-            if tier and row.get(metric) is None:
-                why.setdefault(metric, "not known for failed jobs of production simulations")
+        for metric in ["simulated_years", "chsy"] + [key for key, _, tier, _ in METRICS if tier]:
+            if row.get(metric) is None:
+                why[metric] = "not known for failed jobs of production simulations"
     row["comments"] = build_comments(row, own, group, cfg, energies)
     return row
 
 
 def fill_energy(row, own, from_failed):
-    """Dynamic energy (the sheet column) and total energy (for the comments) of a row."""
+    """Dynamic energy (the metric) and total energy (for the comments) of a row."""
     why = row["why"]
     row["energy_mj"], reason = strict_sum(own, "energy_mj")
     total, _ = strict_sum(own, "energy_total_mj")
@@ -958,7 +936,7 @@ def fill_energy(row, own, from_failed):
 
 
 def build_comments(row, own, group, cfg, energies):
-    """Column S: what the Guide requests but the sheet has no column for, then the caveats."""
+    """General comments: what the Guide asks for besides the metrics (total energy, its source), then the caveats."""
     parts = []
     if energies["total"] is not None:
         parts.append(f"total energy (with idle): {energies['total']:.2f} MJ")
@@ -982,8 +960,8 @@ def build_comments(row, own, group, cfg, energies):
 # --- Output ---
 
 def cell(row, key, spec):
-    """Text of a spreadsheet cell. Text cannot break a paste: no tabs or line breaks, and no
-    double quotes, which Google Sheets reads as the start of a cell spanning several lines."""
+    """Text of a value: plain numbers with a fixed number of decimals; text on one line, without
+    double quotes, so it can be copied into a spreadsheet cell as it is."""
     value = row.get(key)
     if value is None:
         return ""
@@ -992,18 +970,14 @@ def cell(row, key, spec):
     return re.sub(r"\s+", " ", str(value)).strip().replace('"', "'")
 
 
-def paste_file(first_column, metrics):
-    return f"paste_columns_{first_column}_to_{chr(ord(first_column) + len(metrics) - 1)}.tsv"
-
-
 def write_results(directory, rows, results):
+    """Records of what was measured: per setup (the values to type in), per simulation, and how."""
     os.makedirs(directory, exist_ok=True)
-    pasted = []
-    for first, metrics in PASTE_BLOCKS:
-        path = os.path.join(directory, paste_file(first, metrics))
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.writelines("\t".join(cell(row, k, s) for k, _, _, s in metrics) + "\n" for row in rows)
-        pasted.append(path)
+    per_setup = os.path.join(directory, "per_setup.csv")
+    columns = [("platform", None), ("experiment_type", None), ("model", None), ("simulated_years", DECIMALS)]
+    columns += [(key, spec) for key, _, _, spec in METRICS + [CHSY]] + [("comments", None)]
+    with open(per_setup, "w", newline="", encoding="utf-8") as handle:
+        csv.writer(handle).writerows([[k for k, _ in columns]] + [[cell(row, k, s) for k, s in columns] for row in rows])
 
     per_simulation = os.path.join(directory, "per_simulation.csv")
     keys = ["name", "platform", "experiment_type", "model", "n_completed", "n_failed", "n_active", "simulated_years",
@@ -1018,7 +992,7 @@ def write_results(directory, rows, results):
     provenance = os.path.join(directory, "provenance.json")
     with open(provenance, "w", encoding="utf-8") as handle:
         json.dump(build_provenance(rows, results), handle, indent=1)
-    return pasted, per_simulation, provenance
+    return per_setup, per_simulation, provenance
 
 
 PATH_TOKEN = re.compile(r"[^\s,;()\"']*/[^\s,;()\"']*")
@@ -1054,8 +1028,12 @@ def setup_label(row):
     return f"{row['platform']} | {row['experiment_type']} | {row['model']}"
 
 
+def setup_label(row):
+    return f"{row['platform']} | {row['experiment_type']} | {row['model']}"
+
+
 def print_report(rows, results):
-    """Status of every metric, per setup, with the reason when a value is missing."""
+    """Every metric per setup, by tier, or the reason when it is missing."""
     for res in results:
         print(f"\nSimulation {res['name']}: {res['n_completed']} completed, {res['n_failed']} failed, "
               f"{res['n_active']} running or pending")
@@ -1064,18 +1042,19 @@ def print_report(rows, results):
         for warning in res["warnings"]:
             print(f"  WARNING: {warning}")
     for row in rows:
-        years = cell(row, "simulated_years", DECIMALS) or "not known"
         print(f"\n=== {setup_label(row)} " + "=" * 20)
-        print(f"  Simulated years (you type them in column E): {years}")
-        for first, metrics in PASTE_BLOCKS:
-            print(f"  Columns {first} to {chr(ord(first) + len(metrics) - 1)}")
-            for key, label, _, spec in (m for m in metrics if m[0] != "comments"):
+        for title, metrics in (("Simulated years (as given)", [("simulated_years", "Simulated Years", 1, DECIMALS)]),
+                               ("Tier 1", [m for m in METRICS if m[2] == 1]), ("Tier 2", [m for m in METRICS if m[2] == 2]),
+                               ("Tier 3", [m for m in METRICS if m[2] == 3]), ("Not asked by the Guide", [CHSY])):
+            print(f"  {title}")
+            for key, label, _, spec in metrics:
                 text = cell(row, key, spec)
-                print(f"    {label:38s} {text if text else '-':>16s}  {'' if text else row['why'].get(key, '')}")
+                print(f"    {label:38s} {text or '-':>14s}  {'' if text else row['why'].get(key, '')}")
+        print(f"  General comments: {row['comments']}")
     count = sum(len(res["warnings"]) for res in results)
     if count:
         print(f"\n{count} WARNING{'S' if count > 1 else ''} above: some values cannot be right. "
-              f"Check them before pasting the results.")
+              f"Check them before you report them.")
 
 
 # --- Commands ---
@@ -1107,24 +1086,14 @@ def flag_shared_jobs(results):
 def cmd_check(args):
     rows, results = collect(load_config(args.config))
     print_report(rows, results)
-    print(f"\nNothing was written. When this looks right:  {next_command('run')}")
+    print(f"\nNothing was saved. To keep a record of these values:  {next_command('run')}")
 
 
 def cmd_run(args):
     rows, results = collect(load_config(args.config))
     print_report(rows, results)
-    pasted, per_simulation, provenance = write_results(args.output, rows, results)
-    print(f"\nResults in {args.output}/")
-    print("In tab 'Experiment Metrics', each setup has its own row, where you type platform, experiment type,")
-    print("model, simulated years, grid points and complexity. The files have one line per setup, in this order:")
-    for number, row in enumerate(rows, 1):
-        print(f"  {number}. {setup_label(row)}")
-    for (first, _), path in zip(PASTE_BLOCKS, pasted):
-        print(f"Paste {path} at column {first} of the first of these rows.")
-    print("Keep the rows in the order above, or paste line by line. To bring a file in: select the cell, then")
-    print("File > Import > Upload, 'Replace data at selected cell', separator Tab. Or copy it from a text editor;")
-    print("not from a terminal, which turns tabs into spaces.")
-    print(f"Kept for your records: {per_simulation} and {provenance}")
+    files = write_results(args.output, rows, results)
+    print("Saved for your records: " + ", ".join(files))
     print(f"Metric definitions: {GUIDELINES}")
     print(f"Issues or doubts: {TASK_TEAM}, {CONTACT}")
 
@@ -1266,7 +1235,7 @@ def cmd_init(args):
         simulation_lines.append(f"jobs = {selection}")
     else:
         simulation_lines += [f"job_name = {selection}", f"since = {ask('First day to search for jobs (YYYY-MM-DD)')}"]
-    simulation_lines += [f"simulated_years = {ask('Simulated years', check=needs_number)}",
+    simulation_lines += [f"simulated_years = {ask('Simulated years, all members together', check=needs_number)}",
                          f"data_output = {ask('Folder with the scientific output, or a size such as 7500 GB')}"]
     everything = ask("Folder with everything the run wrote (output, restarts, logs), for Data Output Intensity",
                      required=False)
