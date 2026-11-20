@@ -120,9 +120,6 @@ SECTION_KEYS = {
                    "jobs", "jobs_file", "job_name", "since", "until", "users",
                    "chsy_no_io", "chsy_standalone", "energy", "energy_total", "energy_source"},
 }
-MOVED = {"simulated_years": "years_per_chunk, the years one chunk simulates", "years_per_job": "years_per_chunk",
-         "model": "restart and executables, now in the [simulation ...] section",
-         "data_output": "<component>.data_output, one per component", "restart": "<component>.restart, one per component"}
 # Per component, as <component>.<key> in the simulation section. Components are the numerical models only.
 COMPONENT_KEYS = {"grid", "levels", "prognostic_variables", "data_output", "restart", "executable"}
 JOB_ID = r"^\d+(_\d+)?(\+\d+)?$"
@@ -178,9 +175,7 @@ def load_config(path):
     for title in parser.sections():
         section, kind = parser[title], title.split()[0]
         if kind not in SECTION_KEYS:
-            hint = (f" (move its {MOVED[kind]})" if kind in MOVED else
-                    " (type that information in the spreadsheet instead)" if kind in ("institute", "component") else "")
-            errors.append(f"[{title}]: unknown section; use machine or simulation{hint}")
+            errors.append(f"[{title}]: unknown section; use machine or simulation")
             continue
         errors += [unknown_setting(title, key, SECTION_KEYS[kind]) for key in section
                    if key not in SECTION_KEYS[kind] and not (kind == "simulation" and "." in key)]   # checked per component
@@ -207,9 +202,7 @@ def section_title(section, errors):
 
 def unknown_setting(title, key, allowed):
     close = difflib.get_close_matches(key, allowed, 1)
-    hint = (f" (use {MOVED[key]})" if key in MOVED else f" (did you mean {close[0]}?)" if close
-            else " (if it is a spreadsheet value, type it there)")
-    return f"[{title}]: unknown setting '{key}'{hint}"
+    return f"[{title}]: unknown setting '{key}'" + (f" (did you mean {close[0]}?)" if close else "")
 
 
 def load_machine(section, name, cfg, errors):
