@@ -1339,7 +1339,7 @@ def cmd_init(args):
     print("not give (institute, machine details, energy mix, model name and type) you type in the spreadsheet.")
     if settings.energy_plugin:
         print(f"This machine reports energy through Slurm with: {settings.energy_plugin}.")
-    lines = ["; CPMIP collection settings. Full list of options: example_cpmip.ini", ""]
+    lines = ["; CPMIP collection settings. Full list of options: cpmip_template.ini", ""]
     if adding:
         lines = []
         print(f"\n{args.config} exists, so this adds a new setup to it. Use --force to start a new file instead.")

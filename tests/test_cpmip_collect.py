@@ -802,8 +802,8 @@ class Inputs(Case):
             self.assertAlmostEqual(float(row["energy_mj"]), 720.0, 2)
             self.assertAlmostEqual(float(row["qsypd"]), 16.0, 2)
 
-    def test_example_config_is_valid(self):
-        cfg = C.load_config(os.path.join(ROOT, "example_cpmip.ini"))
+    def test_template_config_is_valid(self):
+        cfg = C.load_config(os.path.join(ROOT, "cpmip_template.ini"))
         self.assertEqual([s["job_name"] for s in cfg["simulations"]], ["a1b2_*_SIM"])
 
 class OverSsh(Case):

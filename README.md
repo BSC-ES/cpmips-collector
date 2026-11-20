@@ -18,7 +18,7 @@ The report lists, for each setup (platform + experiment type + model), the metri
 
 `run` saves the same values in `per_setup.csv`, and `per_simulation.csv` and `provenance.json` with the details. They are for your records and stay with you.
 
-To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. Use one settings file per cluster. All options are in `example_cpmip.ini`.
+To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. Use one settings file per cluster. All options, and the metrics each one feeds, are in `cpmip_template.ini`.
 
 ## From your laptop
 
@@ -81,7 +81,7 @@ Contact the CMIP7 Energy Consumption and Carbon Footprint Task Team: energy-carb
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see the `LICENSE` file.
 
 ## Maintainers
 
