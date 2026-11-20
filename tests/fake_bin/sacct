@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Stand-in for sacct: prints rows of $FAKE_SACCT_FILE like the real command."""
+import os, sys
+args = sys.argv[1:]
+fmt = next(a.split("=", 1)[1] for a in args if a.startswith("--format="))
+wanted = None
+if "--jobs" in args:
+    wanted = set(args[args.index("--jobs") + 1].split(","))
+with open(os.environ["FAKE_SACCT_FILE"]) as handle:
+    lines = [line.rstrip("\n") for line in handle if line.strip()]
+header = lines[0].split("|")
+missing = os.environ.get("FAKE_SACCT_INVALID_FIELD", "")
+if missing and missing in fmt.split(","):
+    sys.stderr.write('Invalid field requested: "%s"\n' % missing)
+    sys.exit(1)
+for line in lines[1:]:
+    row = dict(zip(header, line.split("|")))
+    base = row["JobID"].split(".")[0].split("+")[0]
+    if wanted is None or base in wanted or base.split("_")[0] in wanted:
+        print("|".join(row.get(f, "") for f in fmt.split(",")))

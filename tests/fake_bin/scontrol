@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""Stand-in for scontrol."""
+import os, sys
+if sys.argv[1:3] == ["show", "config"]:
+    print("ClusterName             = fakecluster")
+    print("AcctGatherEnergyType    = %s" % os.environ.get("FAKE_ENERGY_PLUGIN", "acct_gather_energy/rapl"))
+    print("JobAcctGatherFrequency  = task=30")
+    print("JobAcctGatherParams     = %s" % os.environ.get("FAKE_GATHER_PARAMS", "(null)"))

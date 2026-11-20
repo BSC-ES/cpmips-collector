@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stand-in for ssh: runs the remote command locally, with the fake Slurm commands on its PATH."""
+import os, subprocess, sys
+args = sys.argv[1:]
+index, control = 0, None
+while index < len(args) and args[index].startswith("-"):
+    if args[index] == "-O":
+        control = args[index + 1]
+    index += 2
+host, remote = args[index], " ".join(args[index + 1:])
+with open(os.environ["FAKE_SSH_LOG"], "a") as log:
+    log.write(" ".join(("-O " + control) if control else "" for _ in [0]) + " " + host + " " + remote + "\n")
+if control:
+    sys.exit(0)
+if os.environ.get("FAKE_SSH_DOWN"):
+    sys.stderr.write("ssh: connect to host %s port 22: Connection refused\n" % host)
+    sys.exit(255)
+match = os.environ.get("FAKE_SSH_FAIL_MATCH")
+if match and match in remote:
+    sys.stderr.write("bash: python3: command not found\n")
+    sys.exit(127)
+here = os.path.dirname(os.path.abspath(__file__))
+env = dict(os.environ, PATH=os.path.join(os.path.dirname(here), "fake_bin") + os.pathsep + os.environ["PATH"])
+# A login shell could reset PATH on the test machine; the quoting under test is the same.
+sys.exit(subprocess.call(["bash", "-c", remote.replace("bash -lc ", "bash -c ", 1)], env=env))
