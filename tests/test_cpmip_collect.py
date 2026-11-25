@@ -161,25 +161,35 @@ class Definitions(Case):
         row = self.run_tool(rows, jobs="100,101", years="2") and self.sheet()["Production"]
         self.assertEqual(row["sypd"], "24.00")                  # 4 y / 4 h
 
-    def test_failed_production_jobs_go_to_discarded(self):
+    def test_failed_jobs_count_in_their_simulation(self):
+        # Guide: Core-Hours are those consumed by the experiment, RSYPD includes workflow errors; Discarded is a
+        # type of whole simulation, so a failed job of a production simulation stays in the Production row
         rows = [alloc("100", end=2, nodes=1, cpus=112, energy=int(2e8)),
                 alloc("101", state="FAILED", eligible=2, start=2, end=3, nodes=1, cpus=112, energy=int(1e8)),
                 alloc("102", eligible=3, start=3, end=5, nodes=1, cpus=112, energy=int(2e8))]
         self.run_tool(rows, jobs="100,101,102", years="2", machine_extra="idle_power_w = 0")
         sheet = self.sheet()
-        self.assertEqual(sheet["Production"]["core_hours"], "448.00")
-        self.assertEqual(sheet["Production"]["energy_mj"], "400.00")
-        self.assertEqual(sheet["Production"]["sypd"], "24.00")      # only completed: 4 y in 4 h
-        self.assertEqual(sheet["Production"]["rsypd"], "19.20")     # span 5 h includes the failure
-        self.assertEqual(sheet["Discarded"]["core_hours"], "112.00")
-        self.assertEqual(sheet["Discarded"]["energy_mj"], "100.00")
-        self.assertEqual(sheet["Discarded"]["sypd"], "")
-        self.assertIn("failed jobs: 1 (112.00 core-hours)", sheet["Production"]["comments"])
+        self.assertEqual(list(sheet), ["Production"])
+        self.assertEqual(sheet["Production"]["core_hours"], "560.00")    # 5 h x 112 cores, the failed hour included
+        self.assertEqual(sheet["Production"]["energy_mj"], "500.00")
+        self.assertEqual(sheet["Production"]["sypd"], "24.00")           # only completed: 4 y in 4 h
+        self.assertEqual(sheet["Production"]["rsypd"], "19.20")          # span 5 h includes the failure
+        self.assertEqual(sheet["Production"]["chsy"], "112.00")          # completed jobs only: 448 core-hours / 4 y
+        self.assertIn("includes failed jobs: 1 (112.00 core-hours)", sheet["Production"]["comments"])
 
-    def test_discarded_row_explains_blanks_and_skips_production_notes(self):
+    def test_type_does_not_change_the_values(self):
         rows = [alloc("100", end=2, nodes=1, cpus=112), alloc("101", state="FAILED", start=2, end=3, nodes=1, cpus=112)]
-        done = self.run_tool(rows, jobs="100,101", years="4", command="run")
-        self.assertNotIn("lower bound", self.sheet()["Discarded"]["comments"])
+        values = {}
+        for kind in ("production", "tuning"):
+            self.run_tool(rows, jobs="100,101", years="4", type=kind)
+            row = self.sheet()[kind.capitalize()]
+            values[kind] = (row["core_hours"], row["sypd"], row["rsypd"], row["chsy"])
+        self.assertEqual(values["production"], values["tuning"])
+
+    def test_discarded_simulation_explains_blanks(self):
+        ini = BASE_INI.replace("years_per_chunk = {years}\n", "")
+        rows = [alloc("100", state="TIMEOUT", end=2, nodes=1, cpus=112)]
+        done = self.run_tool(rows, ini=ini, type="discarded", command="run")
         discarded = done.stdout.split("| Discarded |")[1].split("Results in")[0]
         for line in discarded.splitlines():
             if line.rstrip().endswith(" -"):
@@ -191,9 +201,10 @@ class Definitions(Case):
                 alloc("102", eligible=2, start=2, end=3, nodes=1, cpus=112)]
         self.run_tool(rows, jobs="100,101,102", chunk="102", years="1", sim_extra="failed_jobs = 100, 101, 999")
         sheet = self.sheet()
-        self.assertEqual((sheet["Production"]["simulated_years"], sheet["Production"]["core_hours"]), ("1.00", "112.00"))
+        self.assertEqual(list(sheet), ["Production"])
+        self.assertEqual((sheet["Production"]["simulated_years"], sheet["Production"]["core_hours"]), ("1.00", "336.00"))
         self.assertEqual((sheet["Production"]["sypd"], sheet["Production"]["rsypd"]), ("24.00", "8.00"))
-        self.assertEqual(sheet["Discarded"]["core_hours"], "224.00")
+        self.assertIn("includes failed jobs: 2 (224.00 core-hours)", sheet["Production"]["comments"])
         self.assertIn("failed_jobs not among the jobs of the simulation: 999", sheet["Production"]["comments"])
 
     def test_chunk_cannot_be_a_failed_job(self):
@@ -583,13 +594,14 @@ class Inputs(Case):
         self.assertIn("unknown setting 'pue'", done.stderr)
 
     def test_chunk_inputs_count_for_every_completed_chunk(self):
-        # 3 chunks of 2 years, each writing 10 GB of scientific output and 15 GB else; one failed retry adds nothing
+        # 3 chunks of 2 years, each writing 10 GB of scientific output and 15 GB else; one failed retry adds no
+        # years or output, but its core-hours count (Data Intensity is output / the experiment's core-hours)
         rows = [alloc("100", end=1, nodes=1, cpus=112), alloc("101", start=1, end=2, nodes=1, cpus=112),
                 alloc("102", state="FAILED", start=2, end=3, nodes=1, cpus=112), alloc("103", start=3, end=4, nodes=1, cpus=112)]
         self.run_tool(rows, jobs="100,101,102,103", years="2", data="10 GB", sim_extra="all_output = 15 GB")
         row = self.sheet()["Production"]
         self.assertEqual((row["simulated_years"], row["data_output_gb"]), ("6.00", "30.00"))
-        self.assertAlmostEqual(float(row["data_output_intensity"]), 75 / 336.0, 4)
+        self.assertAlmostEqual(float(row["data_output_intensity"]), 75 / 448.0, 4)
 
     def test_chunk_paths_are_relative_to_the_run_directory(self):
         with tempfile.TemporaryDirectory() as rundir:

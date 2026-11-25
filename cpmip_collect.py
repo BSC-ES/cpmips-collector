@@ -824,17 +824,18 @@ def evaluate_simulation(sim, machine, site, sizes):
     elif chunk["kind"] != "completed":
         notes.append(f"chunk_job {chunk['id']} did not complete normally ({chunk['state']}): choose one that did")
     res = {"name": sim["name"], "platform": machine["name"], "experiment_type": sim["label"], "model": sim["model"],
-           "why": {}, "notes": notes, "warnings": [], "jobs": jobs, "energy_source": "", "failed": None}
+           "why": {}, "notes": notes, "warnings": [], "jobs": jobs, "energy_source": ""}
     completed, failed, active = ([j for j in jobs if j["kind"] == kind] for kind in ("completed", "failed", "active"))
     ran = completed + failed
     if active:
         notes.append(f"{len(active)} jobs are still running or pending and are not counted")
     if sim.get("job_name") and not jobs:
         notes.append(f"no job matches '{sim['job_name']}' since {sim['since']}")
-    # Guide, "Targeted CMIP7 simulations": failed runs of a production simulation are Discarded.
-    counted = completed if sim["label"] == "Production" else ran
-    moved = failed if sim["label"] == "Production" else []
-    res.update(n_completed=len(completed), n_failed=len(failed), n_active=len(active))
+    # Failed jobs are part of what the experiment cost (Guide: Core-Hours "consumed by the experiment", RSYPD with
+    # "workflow errors"), whatever its type. The type (production, tuning, discarded) classifies whole simulations.
+    counted = ran
+    res.update(n_completed=len(completed), n_failed=len(failed), n_active=len(active),
+               failed_core_hours=sum(j["core_hours"] for j in failed))
 
     # Simulated years: years of one chunk x completed chunks. Typed in the spreadsheet too, but every metric per year
     # needs them. Failed jobs add no years.
@@ -898,10 +899,6 @@ def evaluate_simulation(sim, machine, site, sizes):
     restart = (totals["restart"], f"optional: {totals['why'].get('restart', '')}")
     put(res, "memory_bloat", *memory_bloat(site, memory_of_files(sim, sizes), restart, chunk, notes, missing_chunk))
     res["warnings"].extend(implausible_values(sim, res, bytes_out))
-
-    if moved:      # for the Discarded row
-        res["failed"] = {"n": len(moved), "core_hours": sum(j["core_hours"] for j in moved), "sizes": job_sizes(moved),
-                         "energy": energy_of_jobs(moved, machine.get("idle_power_w")), "energy_source": site.energy_method}
     return res
 
 
@@ -1042,88 +1039,52 @@ def aggregate(results, cfg):
     """One row per setup (platform + experiment type + model), as in the spreadsheet."""
     groups = {}
     for res in results:
-        key = (res["platform"], res["experiment_type"], res["model"])
-        groups.setdefault(key, {"own": [], "failed": []})["own"].append(res)
-        if res["failed"]:
-            groups.setdefault((res["platform"], "Discarded", res["model"]), {"own": [], "failed": []})["failed"].append(res)
-    return [build_row(key, group, cfg) for key, group in groups.items()]
+        groups.setdefault((res["platform"], res["experiment_type"], res["model"]), []).append(res)
+    return [build_row(key, own, cfg) for key, own in groups.items()]
 
 
-def build_row(key, group, cfg):
+def build_row(key, own, cfg):
     platform, label, model_name = key
-    own, from_failed = group["own"], [r["failed"] for r in group["failed"]]
     row = {"platform": platform, "experiment_type": label, "model": model_name, "why": {}}
     why = row["why"]
-    for metric in ("simulated_years", "data_output_gb"):
+    for metric in ("simulated_years", "data_output_gb", "core_hours"):
         put(row, metric, *strict_sum(own, metric))
 
-    row["core_hours"], reason = strict_sum(own, "core_hours")
-    if row["core_hours"] is None and own:
-        why["core_hours"] = reason
-    elif from_failed:
-        row["core_hours"] = (row["core_hours"] or 0.0) + sum(f["core_hours"] for f in from_failed)
-
-    energies = fill_energy(row, own, from_failed)
+    energies = fill_energy(row, own)
     put(row, "energy_total_mj", energies["total"], why.get("energy_mj", "not known"))
     for metric, seconds in (("sypd", "sec_run"), ("qsypd", "sec_queue"), ("rsypd", "sec_span")):
         put(row, metric, *strict_ratio(own, metric, seconds))
-    sizes = sum((item["sizes"] for item in own + from_failed), collections.Counter())
+    sizes = sum((item["sizes"] for item in own), collections.Counter())
     put(row, "parallelisation", sizes.most_common(1)[0][0] if sizes else None, first_why(own, "parallelisation"))
 
-    outputs, own_hours = [i["all_output_gb"] for i in own], sum(i["core_hours"] or 0 for i in own)
-    computable = own and None not in outputs and row["core_hours"] and own_hours
-    put(row, "data_output_intensity", sum(outputs) / own_hours if computable else None)
-    if own and (None in outputs or not row["core_hours"]):
-        why["data_output_intensity"] = next((i["why"]["data_output_intensity"] for i in own
-                                             if "data_output_intensity" in i["why"]), "not known for failed jobs")
+    outputs, core_hours = [i["all_output_gb"] for i in own], row["core_hours"]
+    computable = None not in outputs and core_hours
+    put(row, "data_output_intensity", sum(outputs) / core_hours if computable else None)
+    if not computable:
+        why["data_output_intensity"] = next((f"{i['name']}: {i['why'][key]}" for i in own for key in
+                                             ("data_output_intensity", "core_hours") if key in i["why"]), "not known")
     for metric in ("data_output_cost", "coupling_cost", "memory_bloat"):
         put(row, metric, *median_known(own, metric))
-    source = (own or group["failed"])[0]                   # the same model: its grid and complexity
-    row["components"] = source["components"]
+    row["components"] = own[0]["components"]               # the same model: its grid and complexity
     for metric in ("grid_points", "complexity"):
-        put(row, metric, source[metric], own[0]["why"].get(metric, "") if own else "")
+        put(row, metric, own[0][metric], own[0]["why"].get(metric, ""))
     chsy = [(i["chsy"], i["simulated_years"]) for i in own]
     put(row, "chsy", sum(c * y for c, y in chsy) / sum(y for _, y in chsy) if chsy and all(c for c, _ in chsy) else None,
         "needs simulated years and completed jobs")
-
-    if not own:
-        for metric in ["simulated_years", "chsy"] + [key for key, _, tier, _ in METRICS if tier]:
-            if row.get(metric) is None:
-                why[metric] = "not known for failed jobs of production simulations"
-    row["comments"] = build_comments(row, own, group, cfg, energies)
+    row["comments"] = build_comments(row, own, cfg, energies)
     return row
 
 
-def fill_energy(row, own, from_failed):
+def fill_energy(row, own):
     """Dynamic energy (the metric) and total energy (for the comments) of a row."""
-    why = row["why"]
     row["energy_mj"], reason = strict_sum(own, "energy_mj")
     total, _ = strict_sum(own, "energy_total_mj")
-    if own and row["energy_mj"] is None:
-        why["energy_mj"] = reason
-    sources = [i["energy_source"] for i in own if i["energy_source"]]
-    for failed in from_failed:
-        energy = failed["energy"]
-        if energy["missing"]:
-            row["energy_mj"], total = None, None
-            why["energy_mj"] = f"{energy['missing']} failed jobs have no energy in accounting"
-            continue
-        sources.append(failed["energy_source"])
-        if not own or row["energy_mj"] is not None:
-            if energy["dynamic"] is None:
-                row["energy_mj"] = None
-                why["energy_mj"] = "total energy is known but idle_power_w is not set"
-            elif "energy_mj" not in why:
-                row["energy_mj"] = (row["energy_mj"] or 0.0) + energy["dynamic"]
-        if total is not None or not own:
-            total = (total or 0.0) + energy["total"]
-    if row["energy_mj"] is not None and row["energy_mj"] <= 0:
-        row["energy_mj"] = None
-        why["energy_mj"] = "failed jobs have no usable energy reading, or idle_power_w is too high"
-    return {"total": total, "sources": sorted(set(sources))}
+    if row["energy_mj"] is None:
+        row["why"]["energy_mj"] = reason
+    return {"total": total, "sources": sorted({i["energy_source"] for i in own if i["energy_source"]})}
 
 
-def build_comments(row, own, group, cfg, energies):
+def build_comments(row, own, cfg, energies):
     """General comments: what the Guide asks for besides the metrics (total energy, its source), then the caveats."""
     parts = []
     if energies["total"] is not None:
@@ -1135,12 +1096,9 @@ def build_comments(row, own, group, cfg, energies):
         parts.append(f"idle power: {idle:g} W/node")
     if row["chsy"]:
         parts.append(f"CHSY: {row['chsy']:.2f} core-hours per simulated year")
-    lost = [i["failed"] for i in own if i["failed"]]
-    if lost:
-        hours = sum(f["core_hours"] for f in lost)
-        parts.append(f"failed jobs: {sum(f['n'] for f in lost)} ({hours:.2f} core-hours), in the Discarded row")
-    if group["failed"]:
-        parts.append(f"includes failed jobs of production simulations: {sum(r['failed']['n'] for r in group['failed'])}")
+    failed = sum(i["n_failed"] for i in own)
+    if failed:
+        parts.append(f"includes failed jobs: {failed} ({sum(i['failed_core_hours'] for i in own):.2f} core-hours)")
     notes = list(dict.fromkeys(note for item in own for note in item["notes"]))
     return "; ".join(parts + notes + [f"cpmip_collect {TOOL_VERSION}, Guide {GUIDE_VERSION}"])
 
