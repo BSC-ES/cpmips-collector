@@ -88,7 +88,9 @@ FAILED_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED",
                  "DEADLINE", "PREEMPTED"}
 NO_VAL_ENERGY = 2 ** 63          # Slurm writes huge NO_VAL numbers when there is no reading
 SHORT_JOB_S = 120                # a shorter job with no energy reading counts as zero energy
+MPIRUN_DAEMONS = {"orted", "prted"}  # Open MPI's mpirun starts these on every node but its own
 DEFAULT_GATHER_S = 30            # Slurm's default accounting sampling period
+MAX_ESTIMATED_COMPLEXITY = 1000  # a restart-based estimate above this is not a count of gridded fields
 SIZE_TIMEOUT_S = 7200            # walking a large output tree over ssh can take a while
 REMOTE_SIZE_COMMAND = "_remote_size"
 ENERGY_METHODS = {
@@ -118,7 +120,8 @@ SECTION_KEYS = {
                    "chunk_job", "rundir", "years_per_chunk", "all_output", "executables",
                    # all jobs of the simulation
                    "jobs", "jobs_file", "job_name", "since", "until", "users",
-                   "chsy_no_io", "chsy_standalone", "energy", "energy_total", "energy_source"},
+                   "failed_jobs", "chsy_no_io", "chsy_standalone", "coupling_cost",
+                   "energy", "energy_total", "energy_source"},
 }
 # Per component, as <component>.<key> in the simulation section. Components are the numerical models only.
 COMPONENT_KEYS = {"grid", "levels", "prognostic_variables", "data_output", "restart", "executable"}
@@ -143,6 +146,27 @@ def parse_quantity(text, units):
     return float(match.group(1)) * units[match.group(2).lower()]
 
 
+def to_number(text):
+    """A number, or a fraction such as 1/12; ValueError if neither."""
+    top, slash, bottom = str(text).partition("/")
+    try:
+        return float(top) / float(bottom) if slash else float(text)
+    except ZeroDivisionError:
+        raise ValueError(f"division by zero in {text}")
+
+
+def parse_ratio(text):
+    """'0.26' or '26%' -> 0.26; None if neither. A plain number above 1 is refused, as it is probably a percentage."""
+    match = re.match(r"^\s*(-?[0-9]*\.?[0-9]+)\s*(%?)\s*$", text or "")
+    if not match:
+        return None
+    value = float(match.group(1)) / (100.0 if match.group(2) else 1.0)
+    return value if match.group(2) or value <= 1 else None
+
+
+RATIO_HINT = "write a ratio such as 0.26, or a percentage such as 26%"
+
+
 def parse_job_ids(text, where, errors):
     """Job IDs from a value; keeps array tasks (123_4), drops heterogeneous suffixes (123+0)."""
     tokens = split_words(text)
@@ -156,7 +180,7 @@ def number(section, key, errors, kind=float):
     if raw in (None, ""):
         return None
     try:
-        return kind(float(raw)) if kind is int else kind(raw)
+        return kind(to_number(raw))
     except ValueError:
         errors.append(f"[{section.name}] {key} = {raw}: a number is expected")
         return None
@@ -272,6 +296,14 @@ def load_simulation(section, cfg, errors):
         energy[key] = parse_quantity(raw.get(key, ""), ENERGY_UNITS)
         if raw.get(key) and energy[key] is None:
             errors.append(f"{where}: {key} = {raw[key]}: write a number with a unit, such as 6615 MJ")
+    coupling = parse_ratio(raw.get("coupling_cost"))
+    if raw.get("coupling_cost") and coupling is None:
+        errors.append(f"{where}: coupling_cost = {raw['coupling_cost']}: {RATIO_HINT}")
+    if raw.get("coupling_cost") and raw.get("chsy_standalone"):
+        errors.append(f"{where}: use only one of coupling_cost and chsy_standalone")
+    failed_ids = parse_job_ids(raw.get("failed_jobs"), where, errors)
+    if len(chunk) == 1 and chunk[0] in failed_ids:
+        errors.append(f"{where}: chunk_job {chunk[0]} is in failed_jobs: choose a job whose model completed")
     rundir = raw.get("rundir", "")
     components = [c.lower() for c in split_list(raw.get("components"))]
     if not components:
@@ -283,6 +315,7 @@ def load_simulation(section, cfg, errors):
         elif field not in COMPONENT_KEYS:
             errors.append(unknown_setting(section.name, key, [f"{comp}.{k}" for k in COMPONENT_KEYS]))
     sim = dict(raw, **numbers, **energy, name=name, label=label, chunk_job=chunk[0] if len(chunk) == 1 else "",
+               coupling_cost=coupling, failed_job_ids=set(failed_ids),
                executables=[(in_rundir(path, rundir), count) for path, count in parse_executables(raw.get("executables")) or []],
                all_output=in_rundir(raw.get("all_output", ""), rundir), components={})
     for comp in components:
@@ -419,10 +452,14 @@ def job_state_kind(states, elapsed):
 
 def component_energy(alloc, steps):
     """(joules, node-seconds they cover) of one job component, or (None, 0): the steps that ran
-    the model (srun or mpirun) if they have a reading, otherwise the whole job."""
+    the model (srun or mpirun) if they have a reading, otherwise the whole job. Open MPI's mpirun starts its
+    daemons (orted) on every node but its own, whose ranks run in the batch step: then that step is added."""
     reading = lambda row: parse_energy(row.get("ConsumedEnergyRaw"))
     node_seconds = lambda row: to_int(row.get("NNodes")) * to_int(row.get("ElapsedRaw"))
     measured = [s for s in steps if s["step"].isdigit() and reading(s) is not None]
+    daemons = [s for s in measured if s.get("JobName") in MPIRUN_DAEMONS]
+    if daemons:
+        measured = daemons + [s for s in steps if s["step"] == "batch" and reading(s) is not None]
     if measured:
         return sum(reading(s) for s in measured), sum(node_seconds(s) for s in measured)
     return (reading(alloc), node_seconds(alloc)) if reading(alloc) is not None else (None, 0)
@@ -697,12 +734,14 @@ def component_totals(sim, sizes):
         gc = comp["horizontal_points"] * comp["levels"] if comp["horizontal_points"] and comp["levels"] else None
         if gc is None:
             why.setdefault("grid_points", f"set {name}.grid and {name}.levels")
-        vc = comp["prognostic_variables"]
+        vc, missing = comp["prognostic_variables"], f"set {name}.prognostic_variables (or {name}.restart, grid and levels)"
         if vc is None and comp["restart"] and gc:
-            restart, _ = total_size([comp["restart"]], sizes)     # Guide, Tier 3 point 1.2: restart size / (G x 8 B)
+            restart, reason = total_size([comp["restart"]], sizes)     # Guide, Tier 3 point 1.2: restart size / (G x 8 B)
             vc = restart / gc / 8.0 if restart else None
+            if restart is None:
+                missing = f"{name}.restart: {reason}"
         if vc is None:
-            why.setdefault("complexity", f"set {name}.prognostic_variables (or {name}.restart, grid and levels)")
+            why.setdefault("complexity", missing)
         components.append({"name": name, "grid": comp["grid"], "horizontal_points": comp["horizontal_points"],
                            "levels": comp["levels"], "grid_points": gc, "complexity": vc,
                            "estimated": comp["prognostic_variables"] is None and vc is not None,
@@ -758,6 +797,12 @@ def evaluate_simulation(sim, machine, site, sizes):
     """All per-simulation metrics; each is None when not available, with the reason in 'why'. Inputs per chunk
     (years, output, memory, size) come from one chunk; totals and ratios from all jobs of the simulation."""
     jobs, notes = site.fetch(sim)
+    for job in jobs:              # Slurm says COMPLETED, but the model failed (e.g. a workflow manager that exits 0)
+        if job["id"] in sim["failed_job_ids"] and job["kind"] == "completed":
+            job["kind"], job["state"] = "failed", job["state"] + " (failed_jobs)"
+    unknown = sorted(sim["failed_job_ids"] - {j["id"] for j in jobs})
+    if unknown:
+        notes.append(f"failed_jobs not among the jobs of the simulation: {', '.join(unknown)}")
     chunk = next((j for j in jobs if sim["chunk_job"] in (j["id"], j["id"].split("_")[0])), None) or next(
         iter(site.fetch({"job_ids": [sim["chunk_job"]]})[0]), None)
     missing_chunk = f"chunk_job {sim['chunk_job']} is not in the accounting (possibly purged): choose another job"
@@ -824,8 +869,14 @@ def evaluate_simulation(sim, machine, site, sizes):
                              ("coupling_cost", "chsy_standalone", "of each component running alone, summed "
                                                                   "(concurrent coupling)")):
         reason = f"optional: set {key}, the core-hours per simulated year {how}"
+        if metric == "coupling_cost":
+            reason += ", or coupling_cost if you measured it (e.g. with LUCIA)"
         put(res, metric, 1.0 - sim[key] / chsy if sim.get(key) is not None and chsy else None,
             reason if sim.get(key) is None else "needs simulated years and completed jobs")
+    if sim.get("coupling_cost") is not None:            # measured by the centre, e.g. with LUCIA
+        res["coupling_cost"] = sim["coupling_cost"]
+        res["why"].pop("coupling_cost", None)
+        notes.append("coupling cost given by the centre")
     for metric in ("grid_points", "complexity"):
         put(res, metric, totals[metric], totals["why"].get(metric, ""))
     res["components"] = totals["components"]
@@ -846,7 +897,8 @@ def implausible_values(sim, res, bytes_out):
     found = []
     # Guide, Tier 3 points 2 and 3.1: both are 1 - (reference core-hours) / (core-hours of the run), so they are
     # below 1, and below 0 only if the reference (run without I/O, or standalone components) cost more.
-    for metric, label, reference, key in (("coupling_cost", "Coupling Cost", "the standalone components", "chsy_standalone"),
+    coupling_key = "coupling_cost" if sim.get("coupling_cost") is not None else "chsy_standalone"
+    for metric, label, reference, key in (("coupling_cost", "Coupling Cost", "the standalone components", coupling_key),
                                           ("data_output_cost", "Data Output Cost", "the run without I/O", "chsy_no_io")):
         value = res[metric]
         if value is not None and value >= 1:
@@ -862,6 +914,10 @@ def implausible_values(sim, res, bytes_out):
         if comp["estimated"] and comp["complexity"] < 1:
             found.append(f"the complexity of {comp['name']} estimated from its restart is {comp['complexity']:.2f}, "
                          f"below one variable: check {comp['name']}.restart, or set {comp['name']}.prognostic_variables")
+        elif comp["estimated"] and comp["complexity"] > MAX_ESTIMATED_COMPLEXITY:
+            found.append(f"the complexity of {comp['name']} estimated from its restart is {comp['complexity']:.0f}, "
+                         f"more than {MAX_ESTIMATED_COMPLEXITY} variables: its restart is probably not gridded fields "
+                         f"(e.g. a vegetation model's state). Set {comp['name']}.prognostic_variables")
     if bytes_out == 0 and sim["label"] != "Discarded":
         found.append("Data Output is 0 GB: check that data_output points to the scientific output")
     return found
@@ -1247,7 +1303,7 @@ def one_of(*answers):
 
 def needs_number(text):
     try:
-        float(text)
+        to_number(text)
     except ValueError:
         return "Please enter a number."
     return None
@@ -1302,23 +1358,21 @@ def needs_executables(text, one=False):
         "write path:processes for each, separated by commas or spaces, such as ifs.exe:595, nemo.exe:187"
 
 
+def needs_ratio(text):
+    return None if parse_ratio(text) is not None else RATIO_HINT[0].upper() + RATIO_HINT[1:] + "."
+
+
 def ask_tier3(simulation_lines):
     """Tier 3: the script only computes the ratios; Memory Bloat also measures files of the chunk."""
-    print("\n--- Tier 3 metrics (press Enter to skip any) ---")
-    print("Data Output Cost: the share of the computing cost caused by writing output. It is")
-    print("1 - (CHSY without I/O) / CHSY, where CHSY is core-hours per simulated year, so it needs")
-    print("the same experiment run again with I/O switched off.")
-    ask_value(simulation_lines, "Core-hours per simulated year of the run without I/O", "chsy_no_io", needs_number)
-    print("\nCoupling Cost: the share of the computing cost lost to coupling and load imbalance. With")
-    print("concurrent coupling (components on separate cores, external coupler, MPMD) it is")
-    print("1 - (sum of the standalone CHSY of the components) / CHSY. Sequential coupling (components")
-    print("take turns on the same cores, SPMD) needs scaling curves: type its value in the spreadsheet.")
-    ask_value(simulation_lines, "Sum of the core-hours per simulated year of each component running alone",
-              "chsy_standalone", needs_number)
-    print("\nMemory Bloat: (memory in use - executable size x processes) / restart size. Slurm gives the")
-    print("memory in use of the chunk; restarts and executables are the components' above, plus the executables")
-    print("of I/O servers here. Paths can be relative to the run directory.")
-    ask_value(simulation_lines, "Executables of I/O servers (e.g. XIOS), as path:processes", "executables", needs_executables)
+    print("\n--- Tier 3 (press Enter to skip any). CHSY: core-hours per simulated year ---")
+    print("Data Output Cost = 1 - (CHSY without I/O) / CHSY, from a rerun with I/O switched off.")
+    ask_value(simulation_lines, "CHSY without I/O", "chsy_no_io", needs_number)
+    print("Coupling Cost = 1 - (sum of the components' standalone CHSY) / CHSY, or measured (e.g. LUCIA).")
+    if not ask_value(simulation_lines, "Coupling cost, if measured (0.26 or 26%)", "coupling_cost", needs_ratio):
+        ask_value(simulation_lines, "Sum of the standalone CHSY", "chsy_standalone", needs_number)
+    print("Memory Bloat = (memory in use - executables x processes) / restart size.")
+    ask_value(simulation_lines, "I/O server executables, as path:processes (e.g. xios.exe:1)", "executables",
+              needs_executables)
 
 
 def in_file(names):
@@ -1375,7 +1429,7 @@ def cmd_init(args):
     print("counts for every completed chunk, and its memory and size are read from it.")
     simulation_lines += [f"chunk_job = {ask('Job ID of the chunk', check=needs_job_ids)}"]
     ask_value(simulation_lines, "Run directory of the chunk (the paths below can be relative to it)", "rundir")
-    simulation_lines.append(f"years_per_chunk = {ask('Simulated years of one chunk (e.g. 0.083333 for a month)', check=needs_number)}")
+    simulation_lines.append(f"years_per_chunk = {ask('Simulated years of one chunk (e.g. 1/12 for a month)', check=needs_number)}")
     print("Per component, what one chunk writes: folders, files or globs, or a size such as 50 GB.")
     for comp in components:
         simulation_lines.append(f"{comp}.data_output = {ask(f'{comp}: scientific output of one chunk')}")

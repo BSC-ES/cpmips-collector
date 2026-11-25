@@ -49,8 +49,8 @@ def alloc(job, state="COMPLETED", submit=0, eligible=0, start=0, end=1, nodes=2,
     return "|".join(values[k] for k in HEADER)
 
 
-def step(job, name, tasks="", ave="", energy="", elapsed=3600, nodes=2, start=0, end=1, nodelist="n[1-2]"):
-    values = dict(JobID=f"{job}.{name}", JobName=name, State="COMPLETED", Partition="", Submit=time(0), Eligible=time(0),
+def step(job, name, tasks="", ave="", energy="", elapsed=3600, nodes=2, start=0, end=1, nodelist="n[1-2]", jobname=None):
+    values = dict(JobID=f"{job}.{name}", JobName=jobname or name, State="COMPLETED", Partition="", Submit=time(0), Eligible=time(0),
                   Start=time(start), End=time(end), ElapsedRaw=str(elapsed), AllocCPUS="224", NNodes=str(nodes), NodeList=nodelist,
                   NTasks=str(tasks), AllocTRES="", ConsumedEnergyRaw=str(energy), AveRSS=ave)
     return "|".join(values[k] for k in HEADER)
@@ -185,6 +185,26 @@ class Definitions(Case):
             if line.rstrip().endswith(" -"):
                 self.fail("blank value without a reason: " + line)
 
+    def test_failed_jobs_completed_in_slurm(self):
+        # ScriptEngine (EC-Earth4) exits normally when the model crashed: Slurm says COMPLETED
+        rows = [alloc("100", end=1, nodes=1, cpus=112), alloc("101", eligible=1, start=1, end=2, nodes=1, cpus=112),
+                alloc("102", eligible=2, start=2, end=3, nodes=1, cpus=112)]
+        self.run_tool(rows, jobs="100,101,102", chunk="102", years="1", sim_extra="failed_jobs = 100, 101, 999")
+        sheet = self.sheet()
+        self.assertEqual((sheet["Production"]["simulated_years"], sheet["Production"]["core_hours"]), ("1.00", "112.00"))
+        self.assertEqual((sheet["Production"]["sypd"], sheet["Production"]["rsypd"]), ("24.00", "8.00"))
+        self.assertEqual(sheet["Discarded"]["core_hours"], "224.00")
+        self.assertIn("failed_jobs not among the jobs of the simulation: 999", sheet["Production"]["comments"])
+
+    def test_chunk_cannot_be_a_failed_job(self):
+        done = self.run_tool([alloc("100", end=1)], sim_extra="failed_jobs = 100")
+        self.assertIn("chunk_job 100 is in failed_jobs", done.stderr)
+
+    def test_years_as_a_fraction(self):
+        row = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], years="1/12") and self.sheet()["Production"]
+        self.assertEqual(row["sypd"], "2.00")                  # 1/12 year in 1 h
+        self.assertIn("a number is expected", self.run_tool([alloc("100", end=1)], years="1/0").stderr)
+
     def test_tuning_keeps_failed_jobs(self):
         rows = [alloc("100", end=1, nodes=1, cpus=112), alloc("101", state="FAILED", start=1, end=2, nodes=1, cpus=112)]
         self.run_tool(rows, jobs="100,101", type="tuning", years="1")
@@ -268,16 +288,27 @@ class SlurmDetails(Case):
         self.run_tool(rows, machine_extra="idle_power_w = 0")
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "2.78")
 
-    def test_mpirun_energy_is_the_model_step(self):
-        # mpirun (orted): .0 runs on all nodes but the first; only the step counts
+    def test_mpirun_energy_adds_the_batch_node(self):
+        # Open MPI mpirun: orted (.0) runs on all nodes but the first, whose ranks run in the batch step.
+        # The allocation value is wrong (2.8 kW per node), so the two steps are added.
         rows = [alloc("100", end=1, nodes=7, cpus=784, energy=7494378, extra_elapsed=385),
                 step("100", "batch", energy=298860, nodes=1, elapsed=385, nodelist="n1"),
                 step("100", "extern", energy=7494378, nodes=7, elapsed=385, nodelist="n[1-7]"),
-                step("100", "0", energy=1887309, nodes=6, elapsed=369, nodelist="n[2-7]")]
+                step("100", "0", energy=1887309, nodes=6, elapsed=369, nodelist="n[2-7]", jobname="orted")]
         self.run_tool(rows, machine_extra="idle_power_w = 100")
-        # dynamic = 1887309 J - 100 W x 6 nodes x 369 s, the nodes and time of the step
-        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.67")
-        self.assertIn("total energy (with idle): 1.89 MJ", self.sheet()["Production"]["comments"])
+        # dynamic = 1887309 + 298860 J - 100 W x (6 nodes x 369 s + 1 node x 385 s)
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.93")
+        self.assertIn("total energy (with idle): 2.19 MJ", self.sheet()["Production"]["comments"])
+
+    def test_mpirun_energy_ignores_helper_steps(self):
+        # MN5 job 49358836 (EC-Earth3): helper srun steps before the model are covered by the batch node
+        rows = [alloc("100", end=1, nodes=2, cpus=448, energy=2320527, extra_elapsed=1293),
+                step("100", "batch", energy=1105308, nodes=1, elapsed=1293, nodelist="n1"),
+                step("100", "0", energy=14196, nodes=1, elapsed=40, nodelist="n1", jobname="bash"),
+                step("100", "1", energy=1120877, nodes=1, elapsed=1293, nodelist="n2", jobname="orted")]
+        self.run_tool(rows, machine_extra="idle_power_w = 350")
+        # 1120877 + 1105308 J - 350 W x 2 x 1293 s
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.32")
 
     def test_srun_on_part_of_the_nodes(self):
         # MN5 job 3513923: Intel MPI on 5 of 7 nodes, the first node (batch) among them
@@ -407,6 +438,19 @@ class Tier3(Case):
     def test_concurrent_coupling(self):
         row = self.run_tool([alloc("100", end=10, nodes=1, cpus=112)], sim_extra="chsy_standalone = 90") and self.sheet()["Production"]
         self.assertAlmostEqual(float(row["coupling_cost"]), 1 - 90 / 112.0, 2)
+
+    def test_measured_coupling_cost(self):
+        for given, expected in (("0.26", "0.26"), ("25.77%", "0.26"), ("8 %", "0.08")):
+            row = self.run_tool([alloc("100", end=10, nodes=1, cpus=112)], sim_extra=f"coupling_cost = {given}") and \
+                self.sheet()["Production"]
+            self.assertEqual(row["coupling_cost"], expected)
+            self.assertIn("coupling cost given by the centre", row["comments"])
+
+    def test_coupling_cost_is_checked(self):
+        done = self.run_tool([alloc("100", end=1)], sim_extra="coupling_cost = 25.77")
+        self.assertIn("coupling_cost = 25.77: write a ratio such as 0.26, or a percentage such as 26%", done.stderr)
+        done = self.run_tool([alloc("100", end=1)], sim_extra="coupling_cost = 0.2\nchsy_standalone = 90")
+        self.assertIn("use only one of coupling_cost and chsy_standalone", done.stderr)
 
     def test_costs_are_explained_when_missing(self):
         out = self.run_tool([alloc("100", end=10, nodes=1, cpus=112)], command="check").stdout
@@ -586,6 +630,17 @@ class Inputs(Case):
         out = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], model_extra="atm.restart = 1 GB").stdout
         self.assertIn("WARNING: the complexity of atm estimated from its restart is 0.26, below one variable", out)
 
+    def test_huge_restart_estimate_warns(self):
+        # LPJ-GUESS (EC-Earth4): 13.5 GB of state on 26031 land cells is not gridded fields
+        ini = BASE_INI.replace("atm.grid = 5242880\natm.levels = 90", "atm.grid = 26031\natm.levels = 1")
+        out = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], ini=ini, model_extra="atm.restart = 13.5 GB").stdout
+        self.assertIn("WARNING: the complexity of atm estimated from its restart is 64827, more than 1000 variables", out)
+
+    def test_missing_restart_is_explained(self):
+        out = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], model_extra="atm.restart = /no/such/rst*",
+                            command="check").stdout
+        self.assertIn("atm.restart: path not found: /no/such/rst*", out)
+
     def test_one_executable_per_component(self):
         done = self.run_tool([alloc("100", end=1)], model_extra="atm.executable = a.exe:1 b.exe:2")
         self.assertIn("atm.executable: write one path:processes", done.stderr)
@@ -741,7 +796,7 @@ class Inputs(Case):
             answers = ["MN5-HBM", "112", "",                                       # a new machine
                        "EC-Earth3", "production", "oifs", "88838", "91", "",       # same model: named EC-Earth3-2
                        "300", "/run", "1", "out", "rst", "ifs.exe:595 nemo.exe:1", "ifs.exe:595", "", "a3_*_SIM", "2026-01-01",
-                       "y", "2100", "2000",                                        # CHSY without I/O, standalone CHSY
+                       "y", "2100", "", "2000",                                    # CHSY without I/O, no coupling cost, standalone CHSY
                        "xios.exe", "xios.exe:1"]                                   # I/O server executables (asked again)
             self.run_init(answers, folder)
             cfg = C.load_config(path)
@@ -766,9 +821,19 @@ class Inputs(Case):
 
     def test_tier3_prompts_explain_the_metrics(self):
         with tempfile.TemporaryDirectory() as folder:
-            self.run_init(self.INIT_START + self.INIT_SIM + ["y", "", "", ""], folder)
-        for text in ("with I/O switched off", "concurrent coupling", "Sequential coupling", "Memory Bloat: (memory in use"):
+            self.run_init(self.INIT_START + self.INIT_SIM + ["y", "", "", "", ""], folder)
+        for text in ("I/O switched off", "standalone CHSY", "LUCIA", "Memory Bloat = (memory in use"):
             self.assertIn(text, self.init_output)
+
+    def test_init_takes_a_measured_coupling_cost(self):
+        with tempfile.TemporaryDirectory() as folder:
+            answers = self.INIT_START + self.INIT_SIM[:11] + ["1/12"] + self.INIT_SIM[12:] + ["y", "", "25.77", "25.77%", ""]
+            path, _ = self.run_init(answers, folder)          # 25.77 is refused, 25.77% accepted; no standalone CHSY asked
+            sim = C.load_config(path)["simulations"][0]
+        self.assertIn("Write a ratio such as 0.26", self.init_output)
+        self.assertNotIn("Sum of the standalone CHSY", self.init_output)
+        self.assertAlmostEqual(sim["coupling_cost"], 0.2577)
+        self.assertAlmostEqual(sim["years_per_chunk"], 1 / 12.0)
 
     def test_check_writes_nothing(self):
         done = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], command="check")
