@@ -279,14 +279,17 @@ class SlurmDetails(Case):
         self.run_tool(rows, machine_extra="idle_power_w = 0")
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "300.00")
 
-    def test_srun_energy_is_the_model_step_not_the_allocation(self):
-        # srun: .0 runs on every node, the batch node included; the allocation value is wrong (15.5 kW per node)
+    def test_implausible_whole_job_energy_uses_the_model_step(self):
+        # srun: .0 runs on every node, the batch node included; the whole-job value is wrong (15.5 kW per node,
+        # 16 x the model step), so the model step is used and a note says so
         rows = [alloc("100", end=1, nodes=7, cpus=784, energy=46737803, extra_elapsed=430),
                 step("100", "batch", energy=349710, nodes=1, elapsed=430, nodelist="n1"),
                 step("100", "extern", energy=46737803, nodes=7, elapsed=430, nodelist="n[1-7]"),
                 step("100", "0", energy=2777235, nodes=7, elapsed=411, nodelist="n[1-7]")]
-        self.run_tool(rows, machine_extra="idle_power_w = 0")
+        out = self.run_tool(rows, machine_extra="idle_power_w = 0").stdout
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "2.78")
+        self.assertIn("1 jobs have a whole-job energy reading above 1.5 times the power per node of their model "
+                      "steps, which cannot be right: their model steps are used (job 100)", out)
 
     def test_mpirun_energy_adds_the_batch_node(self):
         # Open MPI mpirun: orted (.0) runs on all nodes but the first, whose ranks run in the batch step.
@@ -300,24 +303,26 @@ class SlurmDetails(Case):
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.93")
         self.assertIn("total energy (with idle): 2.19 MJ", self.sheet()["Production"]["comments"])
 
-    def test_mpirun_energy_ignores_helper_steps(self):
-        # MN5 job 49358836 (EC-Earth3): helper srun steps before the model are covered by the batch node
+    def test_mpirun_whole_job_energy_when_plausible(self):
+        # MN5 job 49358836 (EC-Earth3, Open MPI mpirun): the whole job reads 897 W per node, the model steps
+        # (orted + batch) 861 W: plausible, so the whole job is used, like the core-hours
         rows = [alloc("100", end=1, nodes=2, cpus=448, energy=2320527, extra_elapsed=1293),
                 step("100", "batch", energy=1105308, nodes=1, elapsed=1293, nodelist="n1"),
                 step("100", "0", energy=14196, nodes=1, elapsed=40, nodelist="n1", jobname="bash"),
                 step("100", "1", energy=1120877, nodes=1, elapsed=1293, nodelist="n2", jobname="orted")]
-        self.run_tool(rows, machine_extra="idle_power_w = 350")
-        # 1120877 + 1105308 J - 350 W x 2 x 1293 s
-        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.32")
+        out = self.run_tool(rows, machine_extra="idle_power_w = 350").stdout
+        # 2320527 J - 350 W x 2 nodes x 1293 s
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.42")
+        self.assertNotIn("cannot be right: their model steps are used", out)
 
-    def test_srun_on_part_of_the_nodes(self):
-        # MN5 job 3513923: Intel MPI on 5 of 7 nodes, the first node (batch) among them
+    def test_whole_job_energy_counts_idle_allocated_nodes(self):
+        # MN5 job 3513923: Intel MPI on 5 of 7 nodes; the 2 idle nodes were allocated too, so they count
         rows = [alloc("100", end=1, nodes=7, cpus=784, energy=290842, extra_elapsed=73),
                 step("100", "batch", energy=45106, nodes=1, elapsed=73, nodelist="gs09r3b19"),
                 step("100", "extern", energy=290842, nodes=7, elapsed=73, nodelist="gs09r3b[19,25-26,29,33,38,41]"),
                 step("100", "0", energy=181133, nodes=5, elapsed=64, nodelist="gs09r3b[19,25-26,29,33]")]
         self.run_tool(rows, machine_extra="idle_power_w = 400")
-        self.assertEqual(self.sheet()["Production"]["energy_mj"], "0.05")      # 181133 J - 400 W x 5 nodes x 64 s
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "0.09")      # 290842 J - 400 W x 7 nodes x 73 s
 
     def test_short_helper_step_without_reading_is_ignored(self):
         rows = [alloc("100", end=1, nodes=1, cpus=112, energy=int(9e9)), step("100", "0", nodes=1, elapsed=3, start=0, end=0),
@@ -485,13 +490,13 @@ class Warnings(Case):
         self.assertNotIn("WARNING", self.run_tool(rows, machine_extra="idle_power_w = 100").stdout)
 
     def test_energy_below_idle_blames_readings_or_idle_power(self):
-        # LUMI job 23419540: 4 nodes, 163 W per node, the batch node alone read 652 W
+        # LUMI job 23419540: 4 nodes, 161 W per node over the whole job, the batch node alone read 652 W
         rows = [alloc("100", end=2, nodes=4, cpus=1024, energy=2879748, extra_elapsed=4471),
                 step("100", "batch", energy=2913930, nodes=1, elapsed=4471, nodelist="n1"),
                 step("100", "0", energy=2879748, nodes=4, elapsed=4407, nodelist="n[1-4]")]
         out = self.run_tool(rows, machine_extra="idle_power_w = 280").stdout
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "")
-        self.assertIn("WARNING: 1 jobs draw less than idle_power_w = 280 W per node (job 100: 163 W)", out)
+        self.assertIn("WARNING: 1 jobs draw less than idle_power_w = 280 W per node (job 100: 161 W)", out)
         self.assertIn("Either idle_power_w is too high or the energy readings are incomplete", out)
         self.assertNotIn("is too high: dynamic energy", out)
 

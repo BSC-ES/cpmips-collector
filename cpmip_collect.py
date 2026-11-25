@@ -89,6 +89,7 @@ FAILED_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED",
 NO_VAL_ENERGY = 2 ** 63          # Slurm writes huge NO_VAL numbers when there is no reading
 SHORT_JOB_S = 120                # a shorter job with no energy reading counts as zero energy
 MPIRUN_DAEMONS = {"orted", "prted"}  # Open MPI's mpirun starts these on every node but its own
+MAX_JOB_POWER_RATIO = 1.5        # whole-job power per node above this x that of the model steps is a wrong reading
 DEFAULT_GATHER_S = 30            # Slurm's default accounting sampling period
 MAX_ESTIMATED_COMPLEXITY = 1000  # a restart-based estimate above this is not a count of gridded fields
 SIZE_TIMEOUT_S = 7200            # walking a large output tree over ssh can take a while
@@ -451,18 +452,25 @@ def job_state_kind(states, elapsed):
 
 
 def component_energy(alloc, steps):
-    """(joules, node-seconds they cover) of one job component, or (None, 0): the steps that ran
-    the model (srun or mpirun) if they have a reading, otherwise the whole job. Open MPI's mpirun starts its
-    daemons (orted) on every node but its own, whose ranks run in the batch step: then that step is added."""
+    """(joules, node-seconds they cover, source) of one job component, or (None, 0, ""). Source "job": the whole
+    job, i.e. every node of the allocation for the whole job, whatever ran in it, like the core-hours. Source
+    "steps": the job has no reading. Source "implausible": the job's power per node is more than
+    MAX_JOB_POWER_RATIO times that of the model steps, a wrong reading Slurm sometimes records. With "steps" and
+    "implausible" the steps that ran the model (srun or mpirun) are used. Open MPI's mpirun starts its daemons
+    (orted) on every node but its own, whose ranks run in the batch step: then that step is added."""
     reading = lambda row: parse_energy(row.get("ConsumedEnergyRaw"))
     node_seconds = lambda row: to_int(row.get("NNodes")) * to_int(row.get("ElapsedRaw"))
     measured = [s for s in steps if s["step"].isdigit() and reading(s) is not None]
     daemons = [s for s in measured if s.get("JobName") in MPIRUN_DAEMONS]
     if daemons:
         measured = daemons + [s for s in steps if s["step"] == "batch" and reading(s) is not None]
-    if measured:
-        return sum(reading(s) for s in measured), sum(node_seconds(s) for s in measured)
-    return (reading(alloc), node_seconds(alloc)) if reading(alloc) is not None else (None, 0)
+    model = (sum(reading(s) for s in measured), sum(node_seconds(s) for s in measured)) if measured else None
+    job = (reading(alloc), node_seconds(alloc)) if reading(alloc) is not None else None
+    if job is None:
+        return model + ("steps",) if model else (None, 0, "")
+    if model and job[1] and model[1] and job[0] / job[1] > MAX_JOB_POWER_RATIO * model[0] / model[1]:
+        return model + ("implausible",)
+    return job + ("job",)
 
 
 def component_memory(steps, nodes, min_step_s):
@@ -516,8 +524,9 @@ def build_job(base, allocs, steps, min_step_s, per_node):
         "end": max(times("End"), default=None), "elapsed": max(seconds), "nodes": sum(nodes), "cpus": sum(cpus),
         "cores": sum(cores), "core_hours": sum(c * e for c, e in zip(cores, seconds)) / 3600.0,
         "partial_node": sum(cpus) < sum(nodes) * per_node,
-        "gpus": sum(parse_gpus(a.get("AllocTRES")) for a in parts), "energy_j": total_or_none([e for e, _ in energies]),
-        "energy_node_s": sum(n for _, n in energies),
+        "gpus": sum(parse_gpus(a.get("AllocTRES")) for a in parts), "energy_j": total_or_none([e for e, _, _ in energies]),
+        "energy_node_s": sum(n for _, n, _ in energies),
+        "energy_from": next((s for s in ("implausible", "steps", "job") if s in {f for _, _, f in energies}), ""),
         "memory_bytes": total_or_none([m for m, _ in memories]), "memory_reason": next((r for _, r in memories if r), ""),
     }
 
@@ -629,7 +638,7 @@ class CsvAccounting:
                 "eligible": parse_time(row.get("eligible")), "start": start, "end": end, "elapsed": elapsed,
                 "nodes": to_int(row["nodes"]), "cpus": cores, "cores": cores, "core_hours": cores * elapsed / 3600.0,
                 "partial_node": False, "gpus": to_int(row.get("gpus")), "energy_j": parse_energy(row.get("energy_j")),
-                "energy_node_s": to_int(row["nodes"]) * elapsed,
+                "energy_node_s": to_int(row["nodes"]) * elapsed, "energy_from": "job",
                 "memory_bytes": memory, "memory_reason": "" if memory else "no memory_bytes in the accounting file"}
 
 
@@ -966,6 +975,11 @@ def evaluate_energy(sim, machine, site, counted, res):
         res["warnings"].append(f"{len(low)} jobs draw less than idle_power_w = {idle:g} W per node ({examples(low)}). "
                                f"A node cannot use less than idle, so either some nodes have no energy readings "
                                f"(compare with sacct, step by step) or idle_power_w is too high")
+    wrong = [j["id"] for j in counted if j.get("energy_from") == "implausible"]
+    if wrong:
+        notes.append(f"{len(wrong)} jobs have a whole-job energy reading above {MAX_JOB_POWER_RATIO:g} times the power "
+                     f"per node of their model steps, which cannot be right: their model steps are used "
+                     f"(job {', '.join(wrong[:3])}{' ...' if len(wrong) > 3 else ''})")
     if any(j["partial_node"] for j in counted):
         notes.append("some jobs did not use whole nodes: Slurm energy is per node, so it includes other jobs")
     if any(j["gpus"] for j in counted) and site.energy_plugin == "rapl":
@@ -1181,7 +1195,7 @@ def scrub_paths(reasons):
 def build_provenance(rows, results):
     """How each number was obtained. Has job IDs and raw values, no user names or paths."""
     job_fields = ("id", "name", "state", "kind", "elapsed", "nodes", "cpus", "cores", "core_hours", "gpus", "energy_j", "energy_node_s",
-                  "memory_bytes")
+                  "energy_from", "memory_bytes")
     return {
         "tool_version": TOOL_VERSION, "guide_version": GUIDE_VERSION,
         "generated": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
