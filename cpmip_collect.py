@@ -1202,7 +1202,10 @@ def print_report(rows, results):
         print(f"\n=== {setup_label(row)} " + "=" * 20)
         for title, metrics in (("Simulated years (years per chunk x completed chunks)", [("simulated_years", "Simulated Years", 1, DECIMALS)]),
                                ("Tier 1", [m for m in METRICS if m[2] == 1]), ("Tier 2", [m for m in METRICS if m[2] == 2]),
-                               ("Tier 3", [m for m in METRICS if m[2] == 3]), ("Not asked by the Guide", [CHSY])):
+                               ("Tier 3", [m for m in METRICS if m[2] == 3]),
+                               ("Other relevant information", [CHSY])):
+            if title == "Other relevant information":
+                print("  " + "=" * 60)
             print(f"  {title}")
             for key, label, _, spec in metrics:
                 text = cell(row, key, spec)

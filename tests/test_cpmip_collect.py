@@ -884,7 +884,7 @@ class Inputs(Case):
         self.assertEqual((row["simulated_years"], row["core_hours"], row["chsy"]), ("1.00", "112.00", "112.00"))
         out = self.done.stdout
         for line in ("=== M1 | Production | M", "  Tier 1\n    Total Core-Hours", "  Tier 3\n    Complexity",
-                     "  Not asked by the Guide\n    CHSY [core-hours per simulated year]", "  General comments: "):
+                     "  Other relevant information\n    CHSY [core-hours per simulated year]", "  General comments: "):
             self.assertIn(line, out)
         self.assertNotIn("column", out.lower())
 
