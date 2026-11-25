@@ -315,6 +315,21 @@ class SlurmDetails(Case):
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.42")
         self.assertNotIn("cannot be right: their model steps are used", out)
 
+    def test_broken_model_step_does_not_reject_the_whole_job(self):
+        # MN5 job 49357700 (EC-Earth3, cancelled before the model started): the whole job reads 568 W per node,
+        # but its orted step 767 J in 3116 s (0.25 W): the steps are broken, so the whole job is used
+        rows = [alloc("100", end=1, nodes=2, cpus=448, energy=3124392, extra_elapsed=2750),
+                step("100", "batch", energy=1491557, nodes=1, elapsed=2752, nodelist="n1"),
+                step("100", "extern", energy=3124392, nodes=2, elapsed=2780, nodelist="n[1-2]"),
+                step("100", "0", energy=14196, nodes=1, elapsed=1, nodelist="n1", jobname="bash"),
+                step("100", "1", energy=14416, nodes=1, elapsed=42, nodelist="n2", jobname="bash"),
+                step("100", "4", energy=767, nodes=1, elapsed=3116, nodelist="n2", jobname="orted")]
+        out = self.run_tool(rows, machine_extra="idle_power_w = 350").stdout
+        # 3124392 J - 350 W x 2 nodes x 2750 s
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "1.20")
+        self.assertNotIn("cannot be right: their model steps are used", out)
+        self.assertNotIn("draw less than idle_power_w", out)
+
     def test_whole_job_energy_counts_idle_allocated_nodes(self):
         # MN5 job 3513923: Intel MPI on 5 of 7 nodes; the 2 idle nodes were allocated too, so they count
         rows = [alloc("100", end=1, nodes=7, cpus=784, energy=290842, extra_elapsed=73),
