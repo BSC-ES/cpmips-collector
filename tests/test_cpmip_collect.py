@@ -485,8 +485,8 @@ class Tier3(Case):
 
     def test_costs_are_explained_when_missing(self):
         out = self.run_tool([alloc("100", end=10, nodes=1, cpus=112)], command="check").stdout
-        self.assertIn("set chsy_no_io, the core-hours per simulated year of the same run with I/O switched off", out)
-        self.assertIn("set chsy_standalone", out)
+        self.assertIn("optional: set chsy_no_io\n", out)
+        self.assertIn("optional: set chsy_standalone or coupling_cost", out)
 
     def test_energy_from_another_source(self):
         extra = "energy = 6615 MJ\nenergy_source = EAR"

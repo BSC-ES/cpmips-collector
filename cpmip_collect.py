@@ -879,12 +879,8 @@ def evaluate_simulation(sim, machine, site, sizes):
 
     # Tier 3: the two costs are 1 - (reference core-hours per simulated year) / CHSY (Guide, points 2 and 3.1)
     res["chsy"] = chsy = sum(j["core_hours"] for j in completed) / years if completed and years else None
-    for metric, key, how in (("data_output_cost", "chsy_no_io", "of the same run with I/O switched off"),
-                             ("coupling_cost", "chsy_standalone", "of each component running alone, summed "
-                                                                  "(concurrent coupling)")):
-        reason = f"optional: set {key}, the core-hours per simulated year {how}"
-        if metric == "coupling_cost":
-            reason += ", or coupling_cost if you measured it (e.g. with LUCIA)"
+    for metric, key, reason in (("data_output_cost", "chsy_no_io", "optional: set chsy_no_io"),
+                                ("coupling_cost", "chsy_standalone", "optional: set chsy_standalone or coupling_cost")):
         put(res, metric, 1.0 - sim[key] / chsy if sim.get(key) is not None and chsy else None,
             reason if sim.get(key) is None else "needs simulated years and completed jobs")
     if sim.get("coupling_cost") is not None:            # measured by the centre, e.g. with LUCIA
