@@ -487,6 +487,16 @@ class Tier3(Case):
         out = self.run_tool([alloc("100", end=10, nodes=1, cpus=112)], command="check").stdout
         self.assertIn("optional: set chsy_no_io\n", out)
         self.assertIn("optional: set chsy_standalone or coupling_cost", out)
+        self.assertIn("optional: set the components' prognostic_variables or restart", out)
+        self.assertNotIn("s1: optional", out)     # one simulation in the row: no need to name it
+
+    def test_reasons_name_the_simulation_when_a_row_has_several(self):
+        second = BASE_INI.split("[simulation s1]")[1].replace("chunk_job = {chunk}", "chunk_job = 101").replace(
+            "jobs = {jobs}", "jobs = 101")
+        ini = BASE_INI + "\n[simulation s2]" + second
+        out = self.run_tool([alloc("100", end=10, nodes=1, cpus=112), alloc("101", end=10, nodes=1, cpus=112)],
+                            ini=ini, command="check").stdout
+        self.assertIn("s1: optional: set chsy_no_io", out)
 
     def test_energy_from_another_source(self):
         extra = "energy = 6615 MJ\nenergy_source = EAR"

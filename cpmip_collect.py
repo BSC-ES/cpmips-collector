@@ -746,8 +746,8 @@ def component_totals(sim, sizes):
     for name, comp in sim["components"].items():
         gc = comp["horizontal_points"] * comp["levels"] if comp["horizontal_points"] and comp["levels"] else None
         if gc is None:
-            why.setdefault("grid_points", f"set {name}.grid and {name}.levels")
-        vc, missing = comp["prognostic_variables"], f"set {name}.prognostic_variables (or {name}.restart, grid and levels)"
+            why.setdefault("grid_points", "set the components' grid and levels")
+        vc, missing = comp["prognostic_variables"], "optional: set the components' prognostic_variables or restart"
         if vc is None and comp["restart"] and gc:
             restart, reason = total_size([comp["restart"]], sizes)     # Guide, Tier 3 point 1.2: restart size / (G x 8 B)
             vc = restart / gc / 8.0 if restart else None
@@ -764,7 +764,7 @@ def component_totals(sim, sizes):
            "complexity": None if complexity is None else int(round(complexity))}
     for key in ("data_output", "restart"):
         lacking = [name for name, comp in sim["components"].items() if not comp[key]]
-        out[key], reason = (None, f"set {lacking[0]}.{key}") if lacking else total_size(
+        out[key], reason = (None, f"set the components' {key}") if lacking else total_size(
             [comp[key] for comp in sim["components"].values()], sizes)
         if out[key] is None:
             why[key] = reason
@@ -1004,11 +1004,17 @@ def memory_bloat(site, instructions, restart, chunk, notes, missing_chunk):
 
 # --- Aggregation: one row per platform + experiment type + model ---
 
+def reason_of(items, item, key, default="not available"):
+    """Why an item lacks a metric; prefixed with its simulation only when a row combines several."""
+    why = item["why"].get(key, default)
+    return f"{item['name']}: {why}" if len(items) > 1 else why
+
+
 def strict_sum(items, key):
     """(sum, why). A partial total would mislead, so one missing value blanks it."""
     for item in items:
         if item[key] is None:
-            return None, f"{item['name']}: {item['why'].get(key, 'not available')}"
+            return None, reason_of(items, item, key)
     return (sum(item[key] for item in items), "") if items else (None, "")
 
 
@@ -1016,14 +1022,14 @@ def strict_ratio(items, key, seconds_key):
     """Simulated years per day of several simulations: a ratio of sums, not a mean of ratios."""
     for item in items:
         if not item["simulated_years"] or not item[seconds_key]:
-            return None, f"{item['name']}: {item['why'].get(key, 'not available')}"
+            return None, reason_of(items, item, key)
     if not items:
         return None, ""
     return sum(i["simulated_years"] for i in items) * 86400.0 / sum(i[seconds_key] for i in items), ""
 
 
 def first_why(items, key, default=""):
-    return next((f"{i['name']}: {i['why'][key]}" for i in items if key in i["why"]), default)
+    return next((reason_of(items, i, key) for i in items if key in i["why"]), default)
 
 
 def median_known(items, key):
@@ -1057,7 +1063,7 @@ def build_row(key, own, cfg):
     computable = None not in outputs and core_hours
     put(row, "data_output_intensity", sum(outputs) / core_hours if computable else None)
     if not computable:
-        why["data_output_intensity"] = next((f"{i['name']}: {i['why'][key]}" for i in own for key in
+        why["data_output_intensity"] = next((reason_of(own, i, key) for i in own for key in
                                              ("data_output_intensity", "core_hours") if key in i["why"]), "not known")
     for metric in ("data_output_cost", "coupling_cost", "memory_bloat"):
         put(row, metric, *median_known(own, metric))
