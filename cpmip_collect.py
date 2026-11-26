@@ -74,7 +74,7 @@ METRICS = [
     ("coupling_cost", "Coupling Cost", 3, DECIMALS),
     ("memory_bloat", "Memory Bloat", 3, DECIMALS),
 ]
-CHSY = ("chsy", "CHSY [core-hours per simulated year]", 0, DECIMALS)      # not asked by the Guide
+CHSY = ("chsy", "CHSY", 0, DECIMALS)      # not asked by the Guide
 
 EXPERIMENT_TYPES = {"production": "Production", "tuning": "Tuning", "discarded": "Discarded"}
 
@@ -1087,7 +1087,8 @@ def fill_energy(row, own):
 
 
 def build_comments(row, own, cfg, energies):
-    """General comments: what the Guide asks for besides the metrics (total energy, its source), then the caveats."""
+    """General comments, one per item: what the Guide asks for besides the metrics (total energy, its source), then
+    the caveats. The spreadsheet gets them in one cell (cell() joins them)."""
     parts = []
     if energies["total"] is not None:
         parts.append(f"total energy (with idle): {energies['total']:.2f} MJ")
@@ -1102,7 +1103,7 @@ def build_comments(row, own, cfg, energies):
     if failed:
         parts.append(f"includes failed jobs: {failed} ({sum(i['failed_core_hours'] for i in own):.2f} core-hours)")
     notes = list(dict.fromkeys(note for item in own for note in item["notes"]))
-    return "; ".join(parts + notes + [f"cpmip_collect {TOOL_VERSION}, Guide {GUIDE_VERSION}"])
+    return parts + notes + [f"cpmip_collect {TOOL_VERSION}, Guide {GUIDE_VERSION}"]
 
 
 # --- Output ---
@@ -1115,6 +1116,8 @@ def cell(row, key, spec):
         return ""
     if spec:
         return format(int(round(value)) if spec == "d" else float(value), spec)
+    if isinstance(value, list):
+        value = "; ".join(value)
     return re.sub(r"\s+", " ", str(value)).strip().replace('"', "'")
 
 
@@ -1182,13 +1185,15 @@ def setup_label(row):
 
 
 def component_lines(components):
-    """One line per component: resolution, complexity and processes, as far as they are known."""
+    """Per component, its name and the lines of its resolution, complexity and processes, as far as they are known."""
     for c in components:
         show = lambda key, spec=",.0f": cell(c, key, spec) or "-"
         grid = f"{c['grid']} = {show('horizontal_points')} points" if c["grid"] else "grid not set"
-        complexity = f"{show('complexity', '.1f')} (estimated)" if c["estimated"] else show("complexity")
-        yield (f"{c['name']}: {grid} x {show('levels')} levels = {show('grid_points')} grid points; "
-               f"complexity {complexity}; parallelisation {show('processes')} processes")
+        complexity = ("not known" if c["complexity"] is None else
+                      f"{show('complexity', '.1f')} (estimated)" if c["estimated"] else show("complexity"))
+        processes = f"{show('processes')} processes" if c["processes"] else "not known"
+        yield c["name"], [f"grid points: {grid} x {show('levels')} levels = {show('grid_points')}",
+                          f"complexity: {complexity}", f"parallelisation: {processes}"]
 
 
 def print_report(rows, results):
@@ -1205,16 +1210,20 @@ def print_report(rows, results):
         for title, metrics in (("Simulated years (years per chunk x completed chunks)", [("simulated_years", "Simulated Years", 1, DECIMALS)]),
                                ("Tier 1", [m for m in METRICS if m[2] == 1]), ("Tier 2", [m for m in METRICS if m[2] == 2]),
                                ("Tier 3", [m for m in METRICS if m[2] == 3]),
-                               ("=" * 60 + "\n  Other relevant information", [CHSY])):
+                               ("=" * 60 + "\n\n  Other relevant information", [CHSY])):
             print(f"  {title}")
             for key, label, _, spec in metrics:
                 text = cell(row, key, spec)
                 print(f"    {label:38s} {text or '-':>14s}  {'' if text else row['why'].get(key, '')}")
         if row["components"]:
-            print("  Components")
-            for line in component_lines(row["components"]):
-                print(f"    {line}")
-        print(f"  General comments: {row['comments']}")
+            print("  Per Component Metrics")
+            for name, lines in component_lines(row["components"]):
+                print(f"    {name}")
+                for line in lines:
+                    print(f"      {line}")
+        print("  General comments")
+        for comment in row["comments"]:
+            print(f"    {comment}")
     count = sum(len(res["warnings"]) for res in results)
     if count:
         print(f"\n{count} WARNING{'S' if count > 1 else ''} above: some values cannot be right. "

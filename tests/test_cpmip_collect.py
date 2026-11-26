@@ -660,10 +660,10 @@ class Inputs(Case):
         out = self.run_tool(rows, ini=ini, machine_extra="idle_power_w = 0",
                             model_extra="atm.prognostic_variables = 9\natm.executable = 1 GB:200\natm.restart = 10 GB\n"
                                         "oce.restart = 10 GB\nexecutables = 1 GB:24").stdout
-        self.assertIn("  Components\n    atm: 5242880 = 5,242,880 points x 90 levels = 471,859,200 grid points; complexity 9; "
-                      "parallelisation 200 processes", out)
-        self.assertIn("    oce: 88838 = 88,838 points x 91 levels = 8,084,258 grid points; complexity 154.6 (estimated); "
-                      "parallelisation - processes", out)
+        self.assertIn("  Per Component Metrics\n    atm\n      grid points: 5242880 = 5,242,880 points x 90 levels = 471,859,200\n"
+                      "      complexity: 9\n      parallelisation: 200 processes\n", out)
+        self.assertIn("    oce\n      grid points: 88838 = 88,838 points x 91 levels = 8,084,258\n"
+                      "      complexity: 154.6 (estimated)\n      parallelisation: not known\n", out)
         self.assertIn("Dynamic Energy Consumption [MJ]", out)
         row = self.sheet()["Production"]
         self.assertEqual((row["energy_mj"], row["energy_total_mj"]), ("200.00", "200.00"))
@@ -895,7 +895,7 @@ class Inputs(Case):
         self.assertEqual((row["simulated_years"], row["core_hours"], row["chsy"]), ("1.00", "112.00", "112.00"))
         out = self.done.stdout
         for line in ("=== M1 | Production | M", "  Tier 1\n    Total Core-Hours", "  Tier 3\n    Complexity",
-                     "  Other relevant information\n    CHSY [core-hours per simulated year]", "  General comments: "):
+                     "  " + "=" * 60 + "\n\n  Other relevant information\n    CHSY ", "  General comments\n    "):
             self.assertIn(line, out)
         self.assertNotIn("column", out.lower())
 
