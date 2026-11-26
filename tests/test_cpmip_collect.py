@@ -90,8 +90,8 @@ class Case(unittest.TestCase):
             return {row["experiment_type"]: row for row in csv.DictReader(handle)}
 
     def simulations(self):
-        """Per simulation, from provenance.json."""
-        with open(os.path.join(self.output, "provenance.json"), encoding="utf-8") as handle:
+        """Per simulation, from details.json."""
+        with open(os.path.join(self.output, "details.json"), encoding="utf-8") as handle:
             return json.load(handle)["simulations"]
 
 
@@ -578,10 +578,10 @@ class Warnings(Case):
     def test_empty_output(self):
         self.assertIn("Data Output is 0 GB", self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data="0 GB").stdout)
 
-    def test_warnings_reach_provenance_without_paths(self):
+    def test_warnings_reach_details_without_paths(self):
         with tempfile.TemporaryDirectory() as empty:
             self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data=empty, sim_extra="chsy_standalone = 224")
-        with open(os.path.join(self.output, "provenance.json")) as handle:
+        with open(os.path.join(self.output, "details.json")) as handle:
             warnings = json.load(handle)["simulations"][0]["warnings"]
         self.assertEqual(len(warnings), 2)
         self.assertNotIn(empty, json.dumps(warnings))
@@ -620,7 +620,7 @@ class Inputs(Case):
             with open(os.path.join(rundir, "output", "a.nc"), "wb") as handle:
                 handle.write(b"x" * 2000000)
             self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data="output", sim_extra=f"rundir = {rundir}")
-            with open(os.path.join(self.output, "provenance.json")) as handle:
+            with open(os.path.join(self.output, "details.json")) as handle:
                 self.assertAlmostEqual(json.load(handle)["rows"][0]["data_output_gb"], 0.002, 6)      # 1 chunk
 
     def test_all_output_includes_the_scientific_output_once(self):
@@ -758,13 +758,13 @@ class Inputs(Case):
         ini = BASE_INI.replace("[model M]", "[model Météo-ESM]").replace("model = M", "model = Météo-ESM")
         self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], ini=ini, env={"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"})
         self.sheet()
-        with open(os.path.join(self.output, "provenance.json"), encoding="utf-8") as handle:
+        with open(os.path.join(self.output, "details.json"), encoding="utf-8") as handle:
             self.assertIn("Météo-ESM", json.load(handle)["rows"][0]["model"])
 
-    def test_paths_stay_out_of_provenance(self):
+    def test_paths_stay_out_of_details(self):
         self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data="/home/someuser/nothing")
         self.assertEqual(self.done.returncode, 0, self.done.stderr)
-        with open(os.path.join(self.output, "provenance.json")) as handle:
+        with open(os.path.join(self.output, "details.json")) as handle:
             self.assertNotIn("someuser", handle.read())
 
     INIT_START = ["MN5", "112", ""]                             # machine, cores per node, idle power
@@ -889,8 +889,8 @@ class Inputs(Case):
         with tempfile.TemporaryDirectory() as folder:
             self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data=folder, years="1")
             row = self.sheet()["Production"]
-        self.assertEqual(sorted(os.listdir(self.output)), ["per_setup.csv", "provenance.json"])
-        with open(os.path.join(self.output, "provenance.json")) as handle:
+        self.assertEqual(sorted(os.listdir(self.output)), ["details.json", "per_setup.csv"])
+        with open(os.path.join(self.output, "details.json")) as handle:
             self.assertNotIn(folder, handle.read())
         self.assertEqual(self.simulations()[0]["name"], "s1")
         self.assertEqual((row["simulated_years"], row["core_hours"], row["chsy"]), ("1.00", "112.00", "112.00"))
@@ -946,7 +946,7 @@ class OverSsh(Case):
             self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], ssh="mn5", data=target)
             self.assertEqual(self.sheet()["Production"]["data_output_gb"], "0.00")
             self.assertIn("_remote_size", self.log())
-            with open(os.path.join(self.output, "provenance.json")) as handle:     # keeps the unrounded values
+            with open(os.path.join(self.output, "details.json")) as handle:     # keeps the unrounded values
                 self.assertAlmostEqual(json.load(handle)["rows"][0]["data_output_gb"], 0.002, 6)
 
     def test_given_sizes_do_not_need_the_remote(self):

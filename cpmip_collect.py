@@ -1121,7 +1121,7 @@ def cell(row, key, spec):
     return re.sub(r"\s+", " ", str(value)).strip().replace('"', "'")
 
 
-# Per simulation, before simulations are combined into a row; in provenance.json
+# Per simulation, before simulations are combined into a row; in details.json
 SIMULATION_VALUES = ["platform", "experiment_type", "model", "n_completed", "n_failed", "n_active", "simulated_years",
                      "core_hours", "data_output_gb", "all_output_gb", "energy_mj", "energy_total_mj", "sypd", "qsypd",
                      "rsypd", "chsy", "parallelisation", "data_output_intensity", "grid_points", "complexity",
@@ -1137,10 +1137,10 @@ def write_results(directory, rows, results):
     with open(per_setup, "w", newline="", encoding="utf-8") as handle:
         csv.writer(handle).writerows([[k for k, _ in columns]] + [[cell(row, k, s) for k, s in columns] for row in rows])
 
-    provenance = os.path.join(directory, "provenance.json")
-    with open(provenance, "w", encoding="utf-8") as handle:
-        json.dump(build_provenance(rows, results), handle, indent=1)
-    return per_setup, provenance
+    details = os.path.join(directory, "details.json")
+    with open(details, "w", encoding="utf-8") as handle:
+        json.dump(build_details(rows, results), handle, indent=1)
+    return per_setup, details
 
 
 PATH_TOKEN = re.compile(r"[^\s,;()\"']*/[^\s,;()\"']*")
@@ -1148,7 +1148,7 @@ NOT_A_PATH = re.compile(r"[A-Z][A-Za-z]*/[A-Za-z-]+")      # I/O, W/node, GB/cor
 
 
 def scrub_path(text):
-    """Paths can contain user names, so they stay out of the provenance file."""
+    """Paths can contain user names, so they stay out of the details file."""
     return PATH_TOKEN.sub(lambda m: m.group() if NOT_A_PATH.fullmatch(m.group()) else "<path>", text)
 
 
@@ -1156,7 +1156,7 @@ def scrub_paths(reasons):
     return {key: scrub_path(text) for key, text in reasons.items()}
 
 
-def build_provenance(rows, results):
+def build_details(rows, results):
     """How each number was obtained. Has job IDs and raw values, no user names or paths."""
     job_fields = ("id", "name", "state", "kind", "elapsed", "nodes", "cpus", "cores", "core_hours", "gpus", "energy_j", "energy_node_s",
                   "energy_from", "memory_bytes")
