@@ -628,8 +628,9 @@ class Inputs(Case):
                 os.makedirs(os.path.dirname(os.path.join(rundir, name)), exist_ok=True)
                 with open(os.path.join(rundir, name), "wb") as handle:
                     handle.write(b"x" * size)
-            for other in ("restart", "restart output"):                  # with or without the output listed again
-                self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data="output",
+            for data, other in (("output", "restart"), ("output", "restart output"),   # output listed again or not
+                                ("output/", "restart/ output/")):                     # folders written with a slash
+                self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data=data,
                               sim_extra=f"rundir = {rundir}\nall_output = {other}")
                 self.assertAlmostEqual(float(self.sheet()["Production"]["data_output_intensity"]), 0.010 / 112, 5)
 

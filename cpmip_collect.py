@@ -728,7 +728,9 @@ def total_size(specs, sizes):
     one inside another listed folder is not counted again."""
     specs = [spec for spec in specs if spec]
     given = [parse_quantity(spec, SIZE_UNITS) for spec in specs]
-    paths = sorted({path for spec, value in zip(specs, given) if value is None for path in split_words(spec)})
+    # "out/" and "out" are the same folder; without the slash a path cannot look as if inside itself
+    paths = sorted({path.rstrip("/") or "/" for spec, value in zip(specs, given) if value is None
+                    for path in split_words(spec)})
     total = sum(value for value in given if value is not None)
     for path in paths:
         if not any(path.startswith(other.rstrip("/") + "/") for other in paths):
