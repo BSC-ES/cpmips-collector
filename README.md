@@ -16,7 +16,7 @@ python3 cpmip_collect.py run      # the same, and saves them in cpmip_results/
 
 The report lists, for each setup (platform + experiment type + model), the metrics by tier: Simulated Years, Total Core-Hours, Total Data Output, Dynamic and Total Energy Consumption (Tier 1); SYPD, QSYPD, RSYPD, Parallelisation, Data Output Intensity and Number of Grid Points (Tier 2); Complexity, Data Output Cost, Coupling Cost and Memory Bloat (Tier 3); and a general comment with what the Guide asks for besides (total energy and its source). It also gives CHSY, core-hours per simulated year, and per component its resolution, complexity and processes.
 
-`run` saves the same values in `per_setup.csv`, and `per_simulation.csv` and `provenance.json` with the details. They are for your records and stay with you.
+`run` saves the same values in `per_setup.csv`, one row per setup, and `provenance.json` with the details: per simulation its values and jobs, and where each value came from. They are for your records and stay with you.
 
 To add another setup, such as another model, configuration or resolution, or more simulations, run `init` again. It adds to the existing `cpmip.ini` and keeps what is there; `init --force` starts a new file instead. Use one settings file per cluster. All options, and the metrics each one feeds, are in `cpmip_template.ini`.
 

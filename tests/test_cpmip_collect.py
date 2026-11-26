@@ -90,8 +90,9 @@ class Case(unittest.TestCase):
             return {row["experiment_type"]: row for row in csv.DictReader(handle)}
 
     def simulations(self):
-        with open(os.path.join(self.output, "per_simulation.csv"), encoding="utf-8") as handle:
-            return list(csv.DictReader(handle))
+        """Per simulation, from provenance.json."""
+        with open(os.path.join(self.output, "provenance.json"), encoding="utf-8") as handle:
+            return json.load(handle)["simulations"]
 
 
 class Definitions(Case):
@@ -121,8 +122,8 @@ class Definitions(Case):
             self.assertRegex(row[key], r"^\d+\.\d\d$", key)
         self.assertRegex(row["data_output_intensity"], r"^\d+\.\d{5}$")
         simulation = self.simulations()[0]
-        self.assertEqual((simulation["sypd"], simulation["coupling_cost"]), (row["sypd"], "0.20"))
-        self.assertEqual(simulation["simulated_years"], "10.00")
+        self.assertEqual((format(simulation["sypd"], ".2f"), format(simulation["coupling_cost"], ".2f")), (row["sypd"], "0.20"))
+        self.assertEqual((simulation["simulated_years"], simulation["n_completed"]), (10.0, 1))
 
     def test_metrics_by_tier(self):
         self.assertEqual([key for key, _, tier, _ in C.METRICS if tier == 1], ["core_hours", "data_output_gb", "energy_mj", "energy_total_mj"])
@@ -228,7 +229,7 @@ class Definitions(Case):
         ini = BASE_INI.replace("simulated_years = {years}\n", "")
         self.run_tool([alloc("100", state="TIMEOUT", end=1, nodes=1, cpus=112)], ini=ini, type="discarded")
         self.assertEqual(self.sheet()["Discarded"]["core_hours"], "112.00")
-        self.assertEqual(self.simulations()[0]["simulated_years"], "")
+        self.assertIsNone(self.simulations()[0]["simulated_years"])
 
     def test_cancelled_before_running_is_ignored(self):
         rows = [alloc("100", end=1, nodes=1, cpus=112),
@@ -888,7 +889,7 @@ class Inputs(Case):
         with tempfile.TemporaryDirectory() as folder:
             self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], data=folder, years="1")
             row = self.sheet()["Production"]
-        self.assertEqual(sorted(os.listdir(self.output)), ["per_setup.csv", "per_simulation.csv", "provenance.json"])
+        self.assertEqual(sorted(os.listdir(self.output)), ["per_setup.csv", "provenance.json"])
         with open(os.path.join(self.output, "provenance.json")) as handle:
             self.assertNotIn(folder, handle.read())
         self.assertEqual(self.simulations()[0]["name"], "s1")

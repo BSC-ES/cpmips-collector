@@ -1121,8 +1121,15 @@ def cell(row, key, spec):
     return re.sub(r"\s+", " ", str(value)).strip().replace('"', "'")
 
 
+# Per simulation, before simulations are combined into a row; in provenance.json
+SIMULATION_VALUES = ["platform", "experiment_type", "model", "n_completed", "n_failed", "n_active", "simulated_years",
+                     "core_hours", "data_output_gb", "all_output_gb", "energy_mj", "energy_total_mj", "sypd", "qsypd",
+                     "rsypd", "chsy", "parallelisation", "data_output_intensity", "grid_points", "complexity",
+                     "data_output_cost", "coupling_cost", "memory_bloat"]
+
+
 def write_results(directory, rows, results):
-    """Records of what was measured: per setup (the values to type in), per simulation, and how."""
+    """Records of what was measured: the values to type in, per setup, and how each was obtained, per simulation."""
     os.makedirs(directory, exist_ok=True)
     per_setup = os.path.join(directory, "per_setup.csv")
     columns = [("platform", None), ("experiment_type", None), ("model", None), ("simulated_years", DECIMALS)]
@@ -1130,20 +1137,10 @@ def write_results(directory, rows, results):
     with open(per_setup, "w", newline="", encoding="utf-8") as handle:
         csv.writer(handle).writerows([[k for k, _ in columns]] + [[cell(row, k, s) for k, s in columns] for row in rows])
 
-    per_simulation = os.path.join(directory, "per_simulation.csv")
-    keys = ["name", "platform", "experiment_type", "model", "n_completed", "n_failed", "n_active", "simulated_years",
-            "core_hours", "data_output_gb", "all_output_gb", "energy_mj", "energy_total_mj", "energy_source", "sypd",
-            "qsypd", "rsypd", "chsy", "parallelisation", "data_output_intensity", "grid_points", "complexity",
-            "data_output_cost", "coupling_cost", "memory_bloat"]
-    formats = {key: spec for key, _, _, spec in METRICS}
-    formats.update(simulated_years=DECIMALS, all_output_gb=DECIMALS, chsy=DECIMALS)
-    with open(per_simulation, "w", newline="", encoding="utf-8") as handle:
-        csv.writer(handle).writerows([keys] + [[cell(res, k, formats.get(k)) for k in keys] for res in results])
-
     provenance = os.path.join(directory, "provenance.json")
     with open(provenance, "w", encoding="utf-8") as handle:
         json.dump(build_provenance(rows, results), handle, indent=1)
-    return per_setup, per_simulation, provenance
+    return per_setup, provenance
 
 
 PATH_TOKEN = re.compile(r"[^\s,;()\"']*/[^\s,;()\"']*")
@@ -1168,7 +1165,7 @@ def build_provenance(rows, results):
         "generated": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "rows": [dict(row, why=scrub_paths(row["why"])) for row in rows],
         "simulations": [{
-            "name": r["name"], "components": r.get("components"),
+            "name": r["name"], **{k: r.get(k) for k in SIMULATION_VALUES}, "components": r.get("components"),
             "notes": r["notes"], "warnings": [scrub_path(w) for w in r["warnings"]],
             "missing": scrub_paths(r["why"]), "energy_source": r["energy_source"],
             "jobs": [{k: j.get(k) for k in job_fields} for j in r["jobs"]],
