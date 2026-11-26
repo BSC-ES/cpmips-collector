@@ -250,10 +250,13 @@ def horizontal_points(grid):
 
 
 def in_rundir(spec, rundir):
-    """Paths relative to the run directory of the chunk; sizes ('2 GB') and absolute paths stay as they are."""
-    if not spec or not rundir or parse_quantity(spec, SIZE_UNITS) is not None:
+    """Paths relative to the run directory of the chunk, without a trailing slash ('out/' and 'out' are one folder);
+    sizes ('2 GB') stay as they are."""
+    if not spec or parse_quantity(spec, SIZE_UNITS) is not None:
         return spec
-    return ", ".join(item if item.startswith(("/", "~", "$")) else f"{rundir.rstrip('/')}/{item}" for item in split_words(spec))
+    paths = (item.rstrip("/") or "/" for item in split_words(spec))
+    return ", ".join(item if not rundir or item.startswith(("/", "~", "$")) else f"{rundir.rstrip('/')}/{item}"
+                     for item in paths)
 
 
 EXECUTABLE = re.compile(r"[\s,]*(.+?):(\d+)(?=[\s,]|$)")
@@ -298,10 +301,11 @@ def load_simulation(section, cfg, errors):
         energy[key] = parse_quantity(raw.get(key, ""), ENERGY_UNITS)
         if raw.get(key) and energy[key] is None:
             errors.append(f"{where}: {key} = {raw[key]}: write a number with a unit, such as 6615 MJ")
-    coupling = parse_ratio(raw.get("coupling_cost"))
-    if raw.get("coupling_cost") and coupling is None:
-        errors.append(f"{where}: coupling_cost = {raw['coupling_cost']}: {RATIO_HINT}")
-    if raw.get("coupling_cost") and raw.get("chsy_standalone"):
+    given_coupling = raw.get("coupling_cost")
+    coupling = parse_ratio(given_coupling)
+    if given_coupling and coupling is None:
+        errors.append(f"{where}: coupling_cost = {given_coupling}: {RATIO_HINT}")
+    if given_coupling and raw.get("chsy_standalone"):
         errors.append(f"{where}: use only one of coupling_cost and chsy_standalone")
     failed_ids = parse_job_ids(raw.get("failed_jobs"), where, errors)
     if len(chunk) == 1 and chunk[0] in failed_ids:
@@ -728,12 +732,10 @@ def total_size(specs, sizes):
     one inside another listed folder is not counted again."""
     specs = [spec for spec in specs if spec]
     given = [parse_quantity(spec, SIZE_UNITS) for spec in specs]
-    # "out/" and "out" are the same folder; without the slash a path cannot look as if inside itself
-    paths = sorted({path.rstrip("/") or "/" for spec, value in zip(specs, given) if value is None
-                    for path in split_words(spec)})
+    paths = sorted({path for spec, value in zip(specs, given) if value is None for path in split_words(spec)})
     total = sum(value for value in given if value is not None)
     for path in paths:
-        if not any(path.startswith(other.rstrip("/") + "/") for other in paths):
+        if not any(path.startswith(other + "/") for other in paths):
             size, why = resolve_size(path, sizes)
             if size is None:
                 return None, why
@@ -749,14 +751,13 @@ def component_totals(sim, sizes):
         gc = comp["horizontal_points"] * comp["levels"] if comp["horizontal_points"] and comp["levels"] else None
         if gc is None:
             why.setdefault("grid_points", "set the components' grid and levels")
-        vc, missing = comp["prognostic_variables"], "optional: set the components' prognostic_variables or restart"
+        vc, restart = comp["prognostic_variables"], 0
         if vc is None and comp["restart"] and gc:
             restart, reason = total_size([comp["restart"]], sizes)     # Guide, Tier 3 point 1.2: restart size / (G x 8 B)
             vc = restart / gc / 8.0 if restart else None
-            if restart is None:
-                missing = f"{name}.restart: {reason}"
         if vc is None:
-            why.setdefault("complexity", missing)
+            why.setdefault("complexity", f"{name}.restart: {reason}" if restart is None
+                           else "optional: set the components' prognostic_variables or restart")
         components.append({"name": name, "grid": comp["grid"], "horizontal_points": comp["horizontal_points"],
                            "levels": comp["levels"], "grid_points": gc, "complexity": vc,
                            "estimated": comp["prognostic_variables"] is None and vc is not None,
@@ -828,14 +829,13 @@ def evaluate_simulation(sim, machine, site, sizes):
     res = {"name": sim["name"], "platform": machine["name"], "experiment_type": sim["label"], "model": sim["model"],
            "why": {}, "notes": notes, "warnings": [], "jobs": jobs, "energy_source": ""}
     completed, failed, active = ([j for j in jobs if j["kind"] == kind] for kind in ("completed", "failed", "active"))
-    ran = completed + failed
+    counted = completed + failed
     if active:
         notes.append(f"{len(active)} jobs are still running or pending and are not counted")
     if sim.get("job_name") and not jobs:
         notes.append(f"no job matches '{sim['job_name']}' since {sim['since']}")
-    # Failed jobs are part of what the experiment cost (Guide: Core-Hours "consumed by the experiment", RSYPD with
-    # "workflow errors"), whatever its type. The type (production, tuning, discarded) classifies whole simulations.
-    counted = ran
+    # counted: failed jobs are part of what the experiment cost (Guide: Core-Hours "consumed by the experiment", RSYPD
+    # with "workflow errors"), whatever its type. The type (production, tuning, discarded) classifies whole simulations.
     res.update(n_completed=len(completed), n_failed=len(failed), n_active=len(active),
                failed_core_hours=sum(j["core_hours"] for j in failed))
 
@@ -869,7 +869,7 @@ def evaluate_simulation(sim, machine, site, sizes):
     queued = lambda job: max(0, job["start"] - ready(job)) if job["start"] is not None and ready(job) is not None else 0
     res["sec_run"] = sum(j["elapsed"] for j in completed) or None
     res["sec_queue"] = sum(j["elapsed"] + queued(j) for j in completed) or None
-    res["sec_span"] = sum(j["elapsed"] + queued(j) for j in ran) or None
+    res["sec_span"] = sum(j["elapsed"] + queued(j) for j in counted) or None
     for metric, key in (("sypd", "sec_run"), ("qsypd", "sec_queue"), ("rsypd", "sec_span")):
         put(res, metric, years * 86400.0 / res[key] if years and res[key] else None,
             "needs simulated years and at least one completed job")
@@ -881,13 +881,14 @@ def evaluate_simulation(sim, machine, site, sizes):
 
     # Tier 3: the two costs are 1 - (reference core-hours per simulated year) / CHSY (Guide, points 2 and 3.1)
     res["chsy"] = chsy = sum(j["core_hours"] for j in completed) / years if completed and years else None
-    for metric, key, reason in (("data_output_cost", "chsy_no_io", "optional: set chsy_no_io"),
-                                ("coupling_cost", "chsy_standalone", "optional: set chsy_standalone or coupling_cost")):
-        put(res, metric, 1.0 - sim[key] / chsy if sim.get(key) is not None and chsy else None,
-            reason if sim.get(key) is None else "needs simulated years and completed jobs")
-    if sim.get("coupling_cost") is not None:            # measured by the centre, e.g. with LUCIA
-        res["coupling_cost"] = sim["coupling_cost"]
-        res["why"].pop("coupling_cost", None)
+    cost = lambda key: 1.0 - sim[key] / chsy if sim.get(key) is not None and chsy else None
+    no_years = "needs simulated years and completed jobs"
+    put(res, "data_output_cost", cost("chsy_no_io"), no_years if sim.get("chsy_no_io") is not None else "optional: set chsy_no_io")
+    measured = sim.get("coupling_cost")                 # measured by the centre, e.g. with LUCIA
+    res["coupling_key"] = "chsy_standalone" if measured is None else "coupling_cost"
+    put(res, "coupling_cost", cost("chsy_standalone") if measured is None else measured,
+        no_years if sim.get("chsy_standalone") is not None else "optional: set chsy_standalone or coupling_cost")
+    if measured is not None:
         notes.append("coupling cost given by the centre")
     for metric in ("grid_points", "complexity"):
         put(res, metric, totals[metric], totals["why"].get(metric, ""))
@@ -905,8 +906,7 @@ def implausible_values(sim, res, bytes_out):
     found = []
     # Guide, Tier 3 points 2 and 3.1: both are 1 - (reference core-hours) / (core-hours of the run), so they are
     # below 1, and below 0 only if the reference (run without I/O, or standalone components) cost more.
-    coupling_key = "coupling_cost" if sim.get("coupling_cost") is not None else "chsy_standalone"
-    for metric, label, reference, key in (("coupling_cost", "Coupling Cost", "the standalone components", coupling_key),
+    for metric, label, reference, key in (("coupling_cost", "Coupling Cost", "the standalone components", res["coupling_key"]),
                                           ("data_output_cost", "Data Output Cost", "the run without I/O", "chsy_no_io")):
         value = res[metric]
         if value is not None and value >= 1:
@@ -971,24 +971,23 @@ def evaluate_energy(sim, machine, site, counted, res):
     idle = machine.get("idle_power_w")
     low = [(i, p) for i, p in powers if idle and p < idle]
     if low:
-        res["warnings"].append(f"{len(low)} jobs draw less than idle_power_w = {idle:g} W per node ({examples(low)}). "
+        res["warnings"].append(f"{len(low)} jobs draw less than idle_power_w = {idle:g} W per node ({examples([f'job {i}: {p:.0f} W' for i, p in low])}). "
                                f"A node cannot use less than idle, so either some nodes have no energy readings "
                                f"(compare with sacct, step by step) or idle_power_w is too high")
     wrong = [j["id"] for j in counted if j.get("energy_from") == "implausible"]
     if wrong:
         notes.append(f"{len(wrong)} jobs have a whole-job energy reading above {MAX_JOB_POWER_RATIO:g} times the power "
                      f"per node of their model steps, which cannot be right: their model steps are used "
-                     f"(job {', '.join(wrong[:3])}{' ...' if len(wrong) > 3 else ''})")
+                     f"(job {examples(wrong)})")
     if any(j["partial_node"] for j in counted):
         notes.append("some jobs did not use whole nodes: Slurm energy is per node, so it includes other jobs")
     if any(j["gpus"] for j in counted) and site.energy_plugin == "rapl":
         notes.append("jobs use GPUs but RAPL only measures CPU and DRAM, so GPU energy is not included")
 
 
-def examples(job_powers, limit=3):
-    """'job 123: 163 W, job 456: 90 W ...' for a list of (job ID, watts per node)."""
-    text = ", ".join(f"job {i}: {p:.0f} W" for i, p in job_powers[:limit])
-    return text + (" ..." if len(job_powers) > limit else "")
+def examples(texts, limit=3):
+    """'a, b, c ...': the first few of a list."""
+    return ", ".join(texts[:limit]) + (" ..." if len(texts) > limit else "")
 
 
 def memory_bloat(site, instructions, restart, chunk, notes, missing_chunk):
@@ -1065,8 +1064,7 @@ def build_row(key, own, cfg):
     computable = None not in outputs and core_hours
     put(row, "data_output_intensity", sum(outputs) / core_hours if computable else None)
     if not computable:
-        why["data_output_intensity"] = next((reason_of(own, i, key) for i in own for key in
-                                             ("data_output_intensity", "core_hours") if key in i["why"]), "not known")
+        why["data_output_intensity"] = first_why(own, "data_output_intensity") or first_why(own, "core_hours", "not known")
     for metric in ("data_output_cost", "coupling_cost", "memory_bloat"):
         put(row, metric, *median_known(own, metric))
     row["components"] = own[0]["components"]               # the same model: its grid and complexity
@@ -1207,9 +1205,7 @@ def print_report(rows, results):
         for title, metrics in (("Simulated years (years per chunk x completed chunks)", [("simulated_years", "Simulated Years", 1, DECIMALS)]),
                                ("Tier 1", [m for m in METRICS if m[2] == 1]), ("Tier 2", [m for m in METRICS if m[2] == 2]),
                                ("Tier 3", [m for m in METRICS if m[2] == 3]),
-                               ("Other relevant information", [CHSY])):
-            if title == "Other relevant information":
-                print("  " + "=" * 60)
+                               ("=" * 60 + "\n  Other relevant information", [CHSY])):
             print(f"  {title}")
             for key, label, _, spec in metrics:
                 text = cell(row, key, spec)
@@ -1342,7 +1338,7 @@ def needs_executables(text, one=False):
 
 
 def needs_ratio(text):
-    return None if parse_ratio(text) is not None else RATIO_HINT[0].upper() + RATIO_HINT[1:] + "."
+    return None if parse_ratio(text) is not None else RATIO_HINT.capitalize() + "."
 
 
 def ask_tier3(simulation_lines):
