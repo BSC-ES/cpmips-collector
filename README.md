@@ -1,6 +1,6 @@
 # cpmips-collector
 
-Collects the CMIP7 CPMIP metrics that come from job accounting and disk usage, as defined in the [Guidelines v1.5](https://zenodo.org/records/21258398). One Python file (3.6 or newer), nothing to install. It only reads: it submits no jobs and changes no files.
+Developed at the Barcelona Supercomputing Center for the [CMIP7 Energy Consumption and Carbon Footprint Task Team](https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/). It collects the CMIP7 CPMIP metrics that come from job accounting and disk usage, as defined in the [Guidelines v1.5](https://zenodo.org/records/21258398). One Python file (3.6 or newer), nothing to install. It only reads: it submits no jobs and changes no files.
 
 Institute, machine, energy mix and model details go straight into the Task Team spreadsheet. This tool gives the measured metrics.
 
