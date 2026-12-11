@@ -73,15 +73,7 @@ Copy the values of your simulation into the Task Team spreadsheet. The rest of i
 
 ## Without Slurm
 
-List your jobs in a CSV file, and add `accounting_csv = file.csv` under `[machine ...]` in `cpmip.ini`:
-
-```text
-job_id,state,submit,start,end,nodes,cores
-101,COMPLETED,2026-03-01T00:00:00,2026-03-01T01:00:00,2026-03-01T11:00:00,8,896
-102,FAILED,2026-03-01T11:00:00,2026-03-01T12:00:00,2026-03-01T14:00:00,8,896
-```
-
-You can also add the columns `job_name`, `eligible`, `gpus`, `energy_j` and `memory_bytes`.
+List your jobs in a CSV file like [`example_jobs.csv`](https://github.com/BSC-ES/cpmips-collector/blob/main/example_jobs.csv), and add `accounting_csv = file.csv` under `[machine ...]` in `cpmip.ini`. The columns `energy_j` and `memory_bytes` are optional, and you can also add `job_name`, `eligible` and `gpus`.
 
 ## Help
 

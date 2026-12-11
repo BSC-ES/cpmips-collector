@@ -406,8 +406,12 @@ def close_remote():
 
 def next_command(name, config):
     """The command line to suggest next, keeping --config and --ssh."""
-    return (f"python3 {sys.argv[0]} {name}" + (f" --config {shlex.quote(config)}" if config != "cpmip.ini" else "")
-            + (f" --ssh {REMOTE['host']}" if REMOTE["host"] else ""))
+    words = ["python3", sys.argv[0], name]
+    if config != "cpmip.ini":
+        words += ["--config", config]
+    if REMOTE["host"]:
+        words += ["--ssh", REMOTE["host"]]
+    return " ".join(shlex.quote(word) for word in words)
 
 
 def parse_time(text):
@@ -1212,7 +1216,7 @@ def print_report(rows, results):
             print(f"  {title}")
             for key, label, _, spec in metrics:
                 text = cell(row, key, spec)
-                print(f"    {label:38s} {text or '-':>14s}  {'' if text else row['why'].get(key, '')}")
+                print(f"    {label:38s} {text or '-':>14s}  {'' if text else row['why'].get(key, '')}".rstrip())
         if row["components"]:
             print("  Per Component Metrics")
             for name, lines in component_lines(row["components"]):

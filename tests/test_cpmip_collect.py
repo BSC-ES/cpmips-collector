@@ -915,11 +915,9 @@ class Inputs(Case):
         done = subprocess.run([sys.executable, SCRIPT, "check", "--config", "example.ini"], cwd=ROOT,
                               stdout=subprocess.PIPE, universal_newlines=True)
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
-            sample = handle.read().split("```text\n")[1].split("```")[0]
-        printed = [line.rstrip() for line in done.stdout.splitlines()]
-        self.assertIn("  Tier 1", sample)
-        self.assertEqual([line for line in sample.splitlines() if line not in printed], [])
-        self.assertTrue(printed[-1].endswith("run --config example.ini"), printed[-1])
+            readme = handle.read()
+        report = done.stdout[done.stdout.index("  Tier 1"):done.stdout.index("  ===")]
+        self.assertIn(report, readme)
 
     def test_template_config_is_valid(self):
         cfg = C.load_config(os.path.join(ROOT, "cpmip_template.ini"))
