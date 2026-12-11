@@ -17,7 +17,13 @@ python3 cpmip_collect.py check    # 2. see the metrics
 python3 cpmip_collect.py run      # 3. save them in cpmip_results/
 ```
 
-You get something like this (the numbers are invented):
+To try it first, on any computer, use the invented simulation in `example.ini`:
+
+```sh
+python3 cpmip_collect.py check --config example.ini
+```
+
+You get this:
 
 ```text
   Tier 1
@@ -39,7 +45,7 @@ You get something like this (the numbers are invented):
     Memory Bloat                                     9.49
 ```
 
-Copy the values into the Task Team spreadsheet. The rest of it (institute, machine, model) you fill in yourself.
+Copy the values of your simulation into the Task Team spreadsheet. The rest of it (institute, machine, model) you fill in yourself.
 
 - **To change an answer**, edit `cpmip.ini`. All the settings are explained in `cpmip_template.ini`.
 - **To add another simulation**, run `init` again.

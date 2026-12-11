@@ -911,6 +911,15 @@ class Inputs(Case):
             self.assertAlmostEqual(float(row["energy_mj"]), 720.0, 2)
             self.assertAlmostEqual(float(row["qsypd"]), 16.0, 2)
 
+    def test_example_gives_the_output_in_the_readme(self):
+        done = subprocess.run([sys.executable, SCRIPT, "check", "--config", "example.ini"], cwd=ROOT,
+                              stdout=subprocess.PIPE, universal_newlines=True)
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+            sample = handle.read().split("```text\n")[1].split("```")[0]
+        printed = [line.rstrip() for line in done.stdout.splitlines()]
+        self.assertIn("  Tier 1", sample)
+        self.assertEqual([line for line in sample.splitlines() if line not in printed], [])
+
     def test_template_config_is_valid(self):
         cfg = C.load_config(os.path.join(ROOT, "cpmip_template.ini"))
         self.assertEqual([s["job_name"] for s in cfg["simulations"]], ["a1b2_*_SIM"])
