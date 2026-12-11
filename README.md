@@ -1,56 +1,58 @@
 # cpmips-collector
 
-Developed at the Barcelona Supercomputing Center for the [CMIP7 Energy Consumption and Carbon Footprint Task Team](https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/). It collects the CMIP7 CPMIP metrics that come from job accounting and disk usage, as defined in the [Guidelines v1.5](https://zenodo.org/records/21258398). One Python file (3.6 or newer), nothing to install. It only reads: it submits no jobs and changes no files.
+A Python script that calculates the CPMIP metrics of your CMIP7 simulations. It reads Slurm's job records and the size of your output files, and asks you for the rest. The metrics are defined in the [Guidelines v1.5](https://zenodo.org/records/21258398).
 
-Institute, machine, energy mix and model details go straight into the Task Team spreadsheet. This tool gives the measured metrics.
+It needs Python 3.6 or newer, and nothing else. It does not submit jobs or change your simulations.
 
-## Quick start
+## How to use it
+
+On a login node of the machine where you ran the simulations:
 
 ```sh
-python3 cpmip_collect.py init    # asks a few questions, writes cpmip.ini
-python3 cpmip_collect.py check   # prints the metrics by tier, or why one is missing
-python3 cpmip_collect.py run     # the same, and saves cpmip_results/
+git clone https://github.com/BSC-ES/cpmips-collector.git
+cd cpmips-collector
+
+python3 cpmip_collect.py init     # 1. answer some questions about your simulation
+python3 cpmip_collect.py check    # 2. see the metrics
+python3 cpmip_collect.py run      # 3. save them in cpmip_results/
 ```
 
-- **Where:** on a login node of the cluster, or from your laptop with `--ssh HOST`. Over ssh, accounting and file sizes are read on the cluster, settings and results stay on the laptop.
-- **More setups:** run `init` again to add another model, configuration or simulation to `cpmip.ini` (`--force` starts over). Use one file per cluster.
-- **Results:** `run` writes `per_setup.csv` and `details.json`, with where each value came from.
+Then copy the values into the Task Team spreadsheet.
 
-## What you provide
+- Your answers are saved in `cpmip.ini`, which you can edit. `cpmip_template.ini` shows all the options.
+- To add another simulation, run `init` again.
+- To work from your laptop, add `--ssh HOST` to each command.
 
-Every option, with the metrics it feeds, is in `cpmip_template.ini`.
+## What you need to have at hand
 
-| Per | You give |
+| About | What |
 |---|---|
-| Machine | physical cores per node, idle power per node |
-| Simulation | model, type (`production`, `tuning`, `discarded`), components with grid, levels and prognostic variables |
-| One chunk | one completed job, its run directory, the years it simulates; per component its output, one restart set, `executable:processes` |
-| All jobs | job IDs or a job name pattern, all ensemble members included |
-| Optional | CHSY without I/O, CHSY of the standalone components or a measured coupling cost, energy from another tool |
+| The machine | Physical cores per node; power of an idle node in watts\* |
+| The model | Its components, such as atmosphere and ocean; for each one, its grid points, vertical levels and prognostic variables\* |
+| One job that finished well | Its job ID, how many years it simulates, and where its output, restarts\* and executables\* are |
+| All the jobs | Their job IDs, or a name pattern such as `a1b2_*_SIM` |
+| For Tier 3\* | Core-hours per simulated year with I/O switched off, and with each component running alone |
 
-## Choices the tool makes
+\* Optional. Without it some metrics stay empty, and `check` says why.
 
-- **Chunks:** what one chunk simulates and writes is multiplied by the number of completed jobs. For chunks of different lengths, give the average; fractions such as `1/12` work.
-- **Cores:** allocated physical cores, so hyperthreads are not counted.
-- **Failed jobs:** they stay in their simulation's row. They count in core-hours, energy and RSYPD, but not in simulated years. If Slurm says `COMPLETED` but the model crashed, list the job in `failed_jobs`.
-- **Energy:** the whole job's. If Slurm's whole-job value is implausible (over 1.5 × the power per node of the model steps), the steps are used, and `check` says so.
-- **QSYPD and RSYPD:** they assume the jobs ran one after another.
-- **Data output:** it is measured when you run the tool. If the output was moved, write its size instead, such as `50 GB`. Paths cannot contain spaces.
-- **Memory Bloat:** it uses the chunk job's memory, one restart set and the executables. If the model code is in shared libraries, add them to `executables`; an example is EC-Earth4's `libarpifs.SP.so`.
-- **Complexity:** without `prognostic_variables`, it is estimated from the restart size. That fails for state that is not on a grid, such as LPJ-GUESS's.
-- **Workflow wrappers:** a job that runs several simulations cannot be split, and `check` warns about it.
+## How it counts
 
-## Other schedulers
+- **Years and output:** those of the one job you describe, times the number of jobs that finished well. If your jobs simulate different lengths, give the average.
+- **Core-hours:** physical cores only, not hyperthreads.
+- **Energy:** what Slurm recorded for the whole job. If that value cannot be right, `check` says so and what it used instead.
+- **Failed jobs:** they add core-hours and energy, but no simulated years.
+- **QSYPD and RSYPD:** calculated as if the jobs ran one after another.
 
-Export the accounting to CSV and set `accounting_csv = file.csv` under `[machine ...]`.
+## Without Slurm
 
-- Columns: `job_id, state, submit, start, end, nodes, cores`.
-- Optional columns: `job_name, eligible, gpus, energy_j, memory_bytes`.
-- Times are written as `YYYY-MM-DDTHH:MM:SS`, states use the Slurm names, and cores are physical cores.
+Put your job records in a CSV file, one line per job, and add `accounting_csv = file.csv` to the machine section of `cpmip.ini`.
 
-## More
+- Columns: `job_id, state, submit, start, end, nodes, cores`
+- Optional columns: `job_name, eligible, gpus, energy_j, memory_bytes`
+- Times look like `2026-03-01T14:30:00`, and `state` is `COMPLETED` or `FAILED`.
 
-- [Guidelines v1.5](https://zenodo.org/records/21258398) · [Task Team](https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/) · [Acosta et al. 2024, GMD](https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html)
-- Questions: energy-carbon-questionnaire@wcrp-cmip.org
-- License: MIT, see `LICENSE`.
-- Code: the reported metrics are `METRICS`; the formulas are in `evaluate_simulation()` and `build_row()`.
+## Help
+
+Questions: energy-carbon-questionnaire@wcrp-cmip.org
+
+Developed at the Barcelona Supercomputing Center for the [CMIP7 Energy Consumption and Carbon Footprint Task Team](https://wcrp-cmip.org/cmip7-task-teams/energy-consumption/). Background: [Acosta et al. 2024](https://gmd.copernicus.org/articles/17/3081/2024/gmd-17-3081-2024.html). License: MIT.
