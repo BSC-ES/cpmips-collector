@@ -919,6 +919,7 @@ class Inputs(Case):
         printed = [line.rstrip() for line in done.stdout.splitlines()]
         self.assertIn("  Tier 1", sample)
         self.assertEqual([line for line in sample.splitlines() if line not in printed], [])
+        self.assertTrue(printed[-1].endswith("run --config example.ini"), printed[-1])
 
     def test_template_config_is_valid(self):
         cfg = C.load_config(os.path.join(ROOT, "cpmip_template.ini"))
@@ -984,7 +985,8 @@ class OverSsh(Case):
         self.assertFalse(os.path.exists(marker))
 
     def test_hint_keeps_the_ssh_option(self):
-        self.assertIn("run --ssh mn5", self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], ssh="mn5", command="check").stdout)
+        done = self.run_tool([alloc("100", end=1, nodes=1, cpus=112)], ssh="mn5", command="check")
+        self.assertRegex(done.stdout, r"run --config \S+cpmip\.ini --ssh mn5\n")
 
 
 class Portability(unittest.TestCase):

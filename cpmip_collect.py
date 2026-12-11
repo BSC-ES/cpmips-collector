@@ -191,7 +191,7 @@ def number(section, key, errors, kind=float):
 def load_config(path):
     """Read and validate the configuration; reports every mistake at once."""
     if not os.path.exists(path):
-        raise CollectorError(f"{path} not found. Create it with:  python3 {sys.argv[0]} init")
+        raise CollectorError(f"{path} not found. Create it with:  {next_command('init', path)}")
     parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
     try:
         parser.read(path, encoding="utf-8")
@@ -404,9 +404,10 @@ def close_remote():
         REMOTE["host"] = REMOTE["folder"] = None
 
 
-def next_command(name):
-    """The command line to suggest next, keeping --ssh."""
-    return f"python3 {sys.argv[0]} {name}" + (f" --ssh {REMOTE['host']}" if REMOTE["host"] else "")
+def next_command(name, config):
+    """The command line to suggest next, keeping --config and --ssh."""
+    return (f"python3 {sys.argv[0]} {name}" + (f" --config {shlex.quote(config)}" if config != "cpmip.ini" else "")
+            + (f" --ssh {REMOTE['host']}" if REMOTE["host"] else ""))
 
 
 def parse_time(text):
@@ -1253,7 +1254,7 @@ def flag_shared_jobs(results):
 def cmd_check(args):
     rows, results = collect(load_config(args.config))
     print_report(rows, results)
-    print(f"\nNothing was saved. To keep a record of these values:  {next_command('run')}")
+    print(f"\nNothing was saved. To keep a record of these values:  {next_command('run', args.config)}")
 
 
 def cmd_run(args):
@@ -1436,7 +1437,7 @@ def cmd_init(args):
     with open(args.config, "a" if adding else "w", encoding="utf-8", errors="replace") as handle:
         handle.write(("\n" if adding else "") + "\n".join(lines))
     print(f"\n{'Added' if adding else 'Wrote'} [simulation {name}] {'to' if adding else 'in'} {args.config}. "
-          f"Next:  {next_command('check')}")
+          f"Next:  {next_command('check', args.config)}")
 
 
 def safe_terminal_output():
