@@ -89,7 +89,8 @@ FAILED_STATES = {"FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY", "CANCELLED",
 NO_VAL_ENERGY = 2 ** 63          # Slurm writes huge NO_VAL numbers when there is no reading
 SHORT_JOB_S = 120                # a shorter job with no energy reading counts as zero energy
 MPIRUN_DAEMONS = {"orted", "prted"}  # Open MPI's mpirun starts these on every node but its own
-MAX_JOB_POWER_RATIO = 1.5        # whole-job power per node above this x that of the model steps is a wrong reading
+MAX_JOB_POWER_RATIO = 1.25       # whole-job power per node above this x that of the model steps is a wrong reading
+                                 # (limit set from MareNostrum 5 jobs only; why Slurm records it is unknown)
 MIN_NODE_POWER_W = 50            # a step reading below this per node is broken: no compute node draws so little
 DEFAULT_GATHER_S = 30            # Slurm's default accounting sampling period
 MAX_ESTIMATED_COMPLEXITY = 1000  # a restart-based estimate above this is not a count of gridded fields
@@ -467,15 +468,19 @@ def component_energy(alloc, steps):
     "steps": the job has no reading. Source "implausible": the job's power per node is more than
     MAX_JOB_POWER_RATIO times that of the model steps, a wrong reading Slurm sometimes records. With "steps" and
     "implausible" the steps that ran the model (srun or mpirun) are used. Open MPI's mpirun starts its daemons
-    (orted) on every node but its own, whose ranks run in the batch step: then that step is added. The steps
-    are only compared with the job when each draws at least MIN_NODE_POWER_W per node: a step can be broken
-    too (e.g. an orted step of a job cancelled before the model started)."""
+    (orted) on every node but its own, whose ranks run in the batch step: then that step is added. A
+    one-node job whose numbered steps have no reading is compared with its batch step, which covers only the
+    first node. The steps are only compared with the job when each draws at least MIN_NODE_POWER_W per node: a
+    step can be broken too (e.g. an orted step of a job cancelled before the model started)."""
     reading = lambda row: parse_energy(row.get("ConsumedEnergyRaw"))
     node_seconds = lambda row: to_int(row.get("NNodes")) * to_int(row.get("ElapsedRaw"))
     measured = [s for s in steps if s["step"].isdigit() and reading(s) is not None]
     daemons = [s for s in measured if s.get("JobName") in MPIRUN_DAEMONS]
+    batch = [s for s in steps if s["step"] == "batch" and reading(s) is not None]
     if daemons:
-        measured = daemons + [s for s in steps if s["step"] == "batch" and reading(s) is not None]
+        measured = daemons + batch
+    elif not measured and reading(alloc) is not None and to_int(alloc.get("NNodes")) == 1:
+        measured = batch
     model = (sum(reading(s) for s in measured), sum(node_seconds(s) for s in measured)) if measured else None
     job = (reading(alloc), node_seconds(alloc)) if reading(alloc) is not None else None
     if job is None:

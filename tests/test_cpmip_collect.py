@@ -280,7 +280,7 @@ class SlurmDetails(Case):
         self.assertIn("no energy in accounting", self.done.stdout)
 
     def test_energy_falls_back_to_the_whole_job(self):
-        rows = [alloc("100", end=1, nodes=1, cpus=112, energy=int(1e8)), step("100", "batch", energy=int(5e7), nodes=1),
+        rows = [alloc("100", end=1, nodes=1, cpus=112, energy=int(1e8)), step("100", "batch", energy=int(9e7), nodes=1),
                 step("100", "extern", energy=int(1e8), nodes=1), step("100", "0", nodes=1)]
         self.run_tool(rows, machine_extra="idle_power_w = 0")
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "100.00")
@@ -300,8 +300,17 @@ class SlurmDetails(Case):
                 step("100", "0", energy=2777235, nodes=7, elapsed=411, nodelist="n[1-7]")]
         out = self.run_tool(rows, machine_extra="idle_power_w = 0").stdout
         self.assertEqual(self.sheet()["Production"]["energy_mj"], "2.78")
-        self.assertIn("1 jobs have a whole-job energy reading above 1.5 times the power per node of their model "
+        self.assertIn("1 jobs have a whole-job energy reading above 1.25 times the power per node of their model "
                       "steps, which cannot be right: their model steps are used (job 100)", out)
+
+    def test_one_node_job_is_compared_with_its_batch_step(self):
+        # MN5 job 50108348 (ecRad, no srun): the whole job reads 1865 W, its batch step 855 W, so the batch step is used
+        rows = [alloc("100", end=1, nodes=1, cpus=224, energy=983024, extra_elapsed=527),
+                step("100", "batch", energy=450600, nodes=1, elapsed=527, nodelist="n1"),
+                step("100", "extern", energy=983024, nodes=1, elapsed=527, nodelist="n1")]
+        out = self.run_tool(rows, machine_extra="idle_power_w = 0").stdout
+        self.assertEqual(self.sheet()["Production"]["energy_mj"], "0.45")
+        self.assertIn("cannot be right: their model steps are used (job 100)", out)
 
     def test_mpirun_energy_adds_the_batch_node(self):
         # Open MPI mpirun: orted (.0) runs on all nodes but the first, whose ranks run in the batch step.
